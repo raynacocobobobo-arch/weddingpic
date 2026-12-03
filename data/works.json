@@ -242,7 +242,7 @@
       "title": "欧式",
       "subtitle": "",
       "description": "🔸配色：奶杏帷幔，粉白渐变花艺，白色罗马柱，温柔浪漫\n🔸材质：垂坠布艺帷幔、欧式罗马石膏柱、大团粉白花艺、水晶吊灯\n🔸风格：法式庄园婚礼，沉浸式欧式浪漫，盛大梦幻，故事感满满",
-      "cover": "/images/european.webp",
+      "cover": "/uploads/european-main-v2.webp",
       "details": [
         {
           "id": "3aeef4bf-2175-44d0-9f91-0704edaee27e",
@@ -273,6 +273,11 @@
           "id": "377fac5e-65a6-4c4e-8f61-f633ab5578d5",
           "src": "/uploads/2890aec9-75e1-4c16-90d7-2827dd89c7a3.webp",
           "alt": "欧式 细节"
+        },
+        {
+          "id": "european-original-cover",
+          "src": "/images/european.webp",
+          "alt": "欧式 原封面"
         }
       ],
       "published": true,
