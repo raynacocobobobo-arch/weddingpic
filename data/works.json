@@ -285,7 +285,7 @@
       "title": "法式花园",
       "subtitle": "",
       "description": "🔸配色：米白城堡建筑，搭配粉橙紫多彩花艺+顶部绿植，水晶闪耀\n🔸材质：欧式罗马柱、城堡拱门、大面积垂坠水晶、复古吊灯、自然繁花、云雾造景\n🔸风格：童话花园城堡婚礼，建筑感+自然花艺结合，梦幻盛大，氛围感极强",
-      "cover": "/images/french_garden.webp",
+      "cover": "/uploads/e1464b27-03e3-47cb-885f-6b7a5bc44e21.webp",
       "details": [
         {
           "id": "9485b868-881b-4936-bbaf-e1c8c0799db9",
@@ -321,6 +321,11 @@
           "id": "c17046d4-df42-47b1-82a8-a7edac5f5755",
           "src": "/uploads/76015f3f-db64-4195-8c0a-1533fbdb6776.webp",
           "alt": "法式花园 细节"
+        },
+        {
+          "id": "d50b4f9a-96bd-4351-9eaf-3110195a04ab",
+          "src": "/images/french_garden.webp",
+          "alt": "法式花园 原封面"
         }
       ],
       "published": true,
