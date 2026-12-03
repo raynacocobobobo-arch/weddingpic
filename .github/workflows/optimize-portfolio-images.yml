@@ -1,0 +1,74 @@
+name: Optimize portfolio images
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/optimize-portfolio-images.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: portfolio-image-optimization
+  cancel-in-progress: false
+jobs:
+  optimize:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --omit=dev
+      - name: Optimize existing WebP assets
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          import sharp from 'sharp';
+          import {readFile,writeFile} from 'node:fs/promises';
+          const {works}=JSON.parse(await readFile('data/works.json','utf8'));
+          const assets=new Map();
+          for(const w of works){
+            for(const [src,cover] of [[w.cover,true],...(w.details||[]).map(x=>[x.src,false])]){
+              if(!/^\/(uploads|images)\/[a-zA-Z0-9_-]+\.webp$/.test(src))throw Error('Unexpected image path: '+src);
+              const p=(src.startsWith('/uploads/')?'data':'public')+src;
+              assets.set(p,cover||assets.get(p)||false);
+            }
+          }
+          const stats={full:{count:0,before:0,after:0,changed:0},thumb:{count:0,before:0,after:0,changed:0}};
+          async function save(p,old,out,kind){
+            const m=await sharp(out).metadata();
+            if(m.format!=='webp'||!m.width||!m.height)throw Error('Invalid output '+p);
+            const chosen=out.length<old.length?out:old;
+            if(chosen===out){await writeFile(p,out);stats[kind].changed++;}
+            stats[kind].count++;stats[kind].before+=old.length;stats[kind].after+=chosen.length;
+          }
+          for(const [p,cover] of assets){
+            const original=await readFile(p);
+            const thumb=p.startsWith('data/uploads/')?p.replace('data/uploads/','data/uploads/thumbs/'):p.replace('.webp','-thumb.webp');
+            const oldThumb=await readFile(thumb);
+            const cap=cover?1440:1280;
+            const meta=await sharp(original).metadata();
+            if(meta.format!=='webp')throw Error('Expected WebP '+p);
+            const full=await sharp(original).resize({width:cap,height:cap,fit:'inside',withoutEnlargement:true}).webp({quality:cover?80:78,effort:6,smartSubsample:true}).toBuffer();
+            const preview=await sharp(original).resize({width:480,height:480,fit:'inside',withoutEnlargement:true}).webp({quality:72,effort:6,smartSubsample:true}).toBuffer();
+            await save(p,original,full,'full');
+            await save(thumb,oldThumb,preview,'thumb');
+          }
+          console.log(JSON.stringify(stats,null,2));
+          if(stats.full.count!==assets.size||stats.thumb.count!==assets.size)throw Error('Incomplete optimization');
+          JS
+      - name: Verify and commit optimized images
+        run: |
+          git diff --check
+          git diff --stat
+          git add -- data/uploads public/images
+          if git diff --cached --quiet; then
+            echo "No smaller images were produced."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Optimize portfolio WebP sizes while preserving image proportions"
+          git push origin HEAD:main
