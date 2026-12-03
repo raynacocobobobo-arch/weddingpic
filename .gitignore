@@ -9,3 +9,5 @@ data/uploads/
 data/inquiries.json
 *.log
 .DS_Store
+
+demo-data/
