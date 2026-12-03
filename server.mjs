@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { readFile, writeFile, rename, mkdir, unlink, readdir } from 'node:fs/promises';
+import { readFile, writeFile, rename, mkdir, unlink, readdir, copyFile } from 'node:fs/promises';
 import { createReadStream, existsSync, statSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -70,8 +70,18 @@ async function initialize() {
       const seed = JSON.parse(await readFile(join(ROOT, 'data', 'works.json'), 'utf8'));
       works = seed.works.map(w => ({ ...w, details: (w.details || []).filter(d => {
         const path = typeof d === 'string' ? d : d.src || d.url || d.path || '';
-        return path.startsWith('/images/') && existsSync(join(PUBLIC, path.slice(1)));
+        return (path.startsWith('/images/') && existsSync(join(PUBLIC, path.slice(1)))) ||
+          (/^\/uploads\/[a-f0-9-]{36}\.webp$/.test(path) && existsSync(join(ROOT, 'data', path.slice(1))));
       }) }));
+      // Copy only the selected, versioned seed images; demo edits stay isolated.
+      for (const w of works) {
+        for (const image of [w.cover, ...w.details.map(d => typeof d === 'string' ? d : d.src)]) {
+          if (!/^\/uploads\/[a-f0-9-]{36}\.webp$/.test(image || '')) continue;
+          const filename = image.slice('/uploads/'.length);
+          const source = join(ROOT, 'data', 'uploads', filename);
+          if (existsSync(source) && !existsSync(join(UPLOAD, filename))) await copyFile(source, join(UPLOAD, filename));
+        }
+      }
     } else works = samples;
     await persist(works);
   }
@@ -304,8 +314,12 @@ async function staticFile(req, res, path, isUpload = false) {
       (w.cover === mainSrc || w.details.some(d => d.src === mainSrc)));
     if (!publiclyReferenced && !getSession(req)) throw error(404, '文件不存在');
   }
-  const file = resolve(base, relative);
+  let file = resolve(base, relative);
   if (!file.startsWith(base + sep)) throw error(403, '禁止访问此路径');
+  // Imported originals have no separately supplied thumbnails. Serve the original bytes instead.
+  if (isUpload && /^thumbs\/[a-f0-9-]{36}\.webp$/.test(relative) && !existsSync(file)) {
+    file = join(UPLOAD, relative.slice('thumbs/'.length));
+  }
   let st;
   try { st = statSync(file); } catch { throw error(404, '文件不存在'); }
   if (!st.isFile()) throw error(404, '文件不存在');
