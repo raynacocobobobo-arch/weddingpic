@@ -63,7 +63,7 @@ jobs:
         run: |
           git diff --check
           git diff --stat
-          git add -- data/uploads public/images
+          git add -u -- data/uploads public/images
           if git diff --cached --quiet; then
             echo "No smaller images were produced."
             exit 0
