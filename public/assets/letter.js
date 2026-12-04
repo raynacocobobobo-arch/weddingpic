@@ -1,0 +1,1 @@
+document.querySelectorAll('.chapter-visual img').forEach(img=>{const show=()=>{if(img.naturalWidth)img.closest('figure').hidden=false};img.addEventListener('load',show);if(img.complete)show();});
