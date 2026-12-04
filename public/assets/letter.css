@@ -20,3 +20,8 @@ body{font-size:16px;line-height:1.88;letter-spacing:.012em}
 .letter-logo{display:block;width:140px;max-width:100%;height:auto}.chapter-visual{margin:22px 0 0}.chapter-visual img{display:block;width:100%;height:auto;aspect-ratio:2.35;object-fit:cover;border-radius:4px}.chapter-visual figcaption{font-size:11px;color:var(--muted);margin-top:5px;text-align:right}@media(max-width:680px){.letter-logo{width:105px}.chapter-visual{margin-top:16px}}
 
 .letter-emphasis{margin-top:20px}
+
+/* Consistent navigation on the letter page. */
+.header .nav{flex-shrink:0;white-space:nowrap}
+@media(max-width:680px){.header .wrap{padding:0 12px;gap:8px}.header .nav{gap:clamp(9px,3vw,15px);font-size:12px}.header .letter-logo{width:clamp(76px,23vw,94px);height:48px;object-fit:contain}}
+@media(max-width:350px){.header .wrap{padding:0 8px}.header .nav{gap:8px;font-size:11px}.header .letter-logo{width:72px}}

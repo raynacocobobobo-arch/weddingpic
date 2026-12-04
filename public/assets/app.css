@@ -198,3 +198,10 @@ body{padding-bottom:calc(76px + env(safe-area-inset-bottom,0px))}
 .letter-envelope svg{display:block;width:100%;height:auto}
 .letter-section-link:focus-visible{outline:2px solid #896135;outline-offset:3px}
 @media(max-width:680px){.letter-section .section-heading{margin-bottom:14px}.letter-section-link{grid-template-columns:minmax(0,1fr) minmax(70px,26%);gap:10px;padding:18px 14px}.letter-section-message{font-size:20px}.letter-section-summary{font-size:12px;line-height:1.75}.letter-section .letter-read{font-size:12px;padding:8px 12px}.trust-item strong{font-size:12px}.trust-item span{font-size:9px}}
+
+/* Full-width 2.35:1 letter entry and compact four-item navigation. */
+.letter-section-link{display:block;padding:0;border:0;border-radius:0;background:none;overflow:hidden;aspect-ratio:47/20}
+.letter-entry-banner{display:block;width:100%;height:auto;aspect-ratio:47/20;object-fit:contain}
+.main-nav{flex-shrink:0;white-space:nowrap}
+@media(max-width:700px){.site-header-inner{gap:8px;padding:0 12px}.main-nav{gap:clamp(9px,3vw,15px)}.main-nav a{font-size:12px}.brand img{width:clamp(76px,23vw,94px)}}
+@media(max-width:350px){.site-header-inner{padding:0 8px}.main-nav{gap:8px}.main-nav a{font-size:11px}.brand img{width:72px}}

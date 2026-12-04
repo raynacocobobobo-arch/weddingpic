@@ -186,10 +186,9 @@ function detailDescription(work){
 function letterSection(){
   return '<section class="section-wrap letter-section" aria-labelledby="letter-title">'+
     '<div class="section-heading"><div><p class="overline">A LETTER FROM ENWAN</p><h2 id="letter-title">致客户的一封信</h2></div></div>'+
-    '<a class="letter-section-link" href="letter.html"><div class="letter-section-copy"><p class="letter-section-message">把繁琐交给我们，<br>把幸福留给你们。</p>'+
-    '<p class="letter-section-summary">一对一婚礼管家、自有专业团队、透明报价，从婚前筹备到婚后服务，让结婚更省心。</p><span class="letter-read">阅读来信 →</span></div>'+
-    '<span class="letter-envelope" aria-hidden="true"><svg viewBox="0 0 180 120" fill="none" xmlns="http://www.w3.org/2000/svg"><rect x="10" y="15" width="160" height="92" rx="4" fill="#fffaf2" stroke="#c5a47a" stroke-width="1.5"/><path d="M12 105 72 55M168 105 108 55" stroke="#c5a47a" stroke-width="1.3"/><path d="M12 18 90 74 168 18" fill="#f1e4d2" stroke="#c5a47a" stroke-width="1.5"/><circle cx="90" cy="73" r="13" fill="#a77c46"/><circle cx="90" cy="73" r="10" stroke="#e8d4b8"/><ellipse cx="86" cy="72" rx="5" ry="4" stroke="#fff1d9" transform="rotate(-25 86 72)"/><ellipse cx="94" cy="72" rx="5" ry="4" stroke="#fff1d9" transform="rotate(25 94 72)"/></svg></span></a></section>';
+    '<a class="letter-section-link" href="letter.html" aria-label="阅读致客户的一封信"><img class="letter-entry-banner" src="images/letter-entry-banner.webp" alt="致客户的一封信：关于婚礼、服务与安心，我们想认真和你聊一聊。阅读来信" width="1598" height="680" loading="lazy" decoding="async"></a></section>';
 }
+
 function moreCases(work){
   const related=works.filter(w=>w.id!==work.id&&w.cover).slice(0,4);
   if(!related.length)return '';
