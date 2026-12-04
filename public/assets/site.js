@@ -176,6 +176,21 @@ function card(work) {
     (isFav(work.id)?'取消收藏':'收藏作品') + '" aria-pressed="' + isFav(work.id) + '">' +
     (isFav(work.id)?'♥':'♡') + '</button></div></article>';
 }
+// 2026-12-04: editorial descriptions only replace the exact legacy text; admin edits remain authoritative.
+const editorialDescriptions = {"traditional_chinese":{"original":"🔸配色：正红为主，明黄宫灯，藏蓝点缀，金红相映\n🔸材质：飘逸红绸帷幔、古风纸艺宫灯、重工刺绣婚服、立体金凤雕塑\n🔸风格：沉浸式大气汉婚，古韵恢弘，把古典东方浪漫呈现于婚礼现场","summary":"红绸为幕，宫灯为引，金色装饰与东方礼序交织，营造庄重而浪漫的中式婚礼。","tags":["中国红","鎏金","宫灯暖黄"]},"coffee_drapery":{"original":"🔸配色：裸卡其为主，奶白艺术花饰，黑底衬托，低饱和高级色系\n🔸材质：环形褶皱布幔、巨型立体艺术花、水晶吊灯与串珠、玻璃烛杯花艺\n🔸风格：现代轻奢艺术婚礼，穹顶布幔+水晶，大气震撼，电影感拉满","summary":"低饱和咖色布幔与奶白花饰层层展开，水晶和柔光勾勒出温暖、从容的现代婚礼空间。","tags":["咖色","奶白","水晶光影"]},"pink_drapery":{"original":"主色调：奶杏+浅粉+米白，低饱和温柔色系\n柔和奶杏色布幔贯穿全场，搭配深浅层次的粉色、米白色花艺，没有浓烈撞色，整体干净柔和，氛围感温柔治愈，高级又耐看。\n \n🧶材质\n \n- 顶部布幔：高密度垂坠感布艺，大面积弧形褶皱拉幔，线条流畅飘逸，营造云朵般柔和质感\n\n- 花艺：绣球、浅色系玫瑰、满天星等多种花材组合，团状大花球+细碎小花搭配，层次饱满","summary":"奶杏布幔与浅粉花艺交织，柔软的弧形线条营造轻盈、温柔的婚礼氛围。","tags":["奶杏","浅粉","米白"]},"new_chinese":{"original":"🔸配色：柔粉底色，墨绿竹竿，搭配浅粉米白自然花艺\n🔸材质：书法背景板、竹竿装置、古风流苏灯笼、自然野系花艺\n🔸风格：诗意新中式，竹林圆月，雅致东方意境，现代与国风相融","summary":"竹影、圆月与淡粉花艺相映，以现代空间语言呈现清雅而含蓄的东方意境。","tags":["墨绿","柔粉","米白"]},"forest":{"original":"🔸配色：多层次自然绿+奶白色花簇，黑底烘托秘境氛围\n🔸材质：大型仿真树木、苔藓绿植、野系白花、垂坠水晶珠帘，云雾造景\n🔸风格：沉浸式秘境森系婚礼，将森林搬入室内，大气梦幻，如同踏入仙境","summary":"层次丰富的绿植与白色花艺构成沉浸式森林空间，在柔光与自然质感中开启浪漫仪式。","tags":["自然绿","奶白","森林意境"]},"european":{"original":"🔸配色：奶杏帷幔，粉白渐变花艺，白色罗马柱，温柔浪漫\n🔸材质：垂坠布艺帷幔、欧式罗马石膏柱、大团粉白花艺、水晶吊灯\n🔸风格：法式庄园婚礼，沉浸式欧式浪漫，盛大梦幻，故事感满满","summary":"奶杏帷幔、欧式立柱与粉白花艺相互呼应，呈现典雅而温柔的仪式感。","tags":["奶杏","粉白","欧式建筑"]},"french_garden":{"original":"🔸配色：米白城堡建筑，搭配粉橙紫多彩花艺+顶部绿植，水晶闪耀\n🔸材质：欧式罗马柱、城堡拱门、大面积垂坠水晶、复古吊灯、自然繁花、云雾造景\n🔸风格：童话花园城堡婚礼，建筑感+自然花艺结合，梦幻盛大，氛围感极强","summary":"城堡拱门与自然繁花构成梦幻花园，水晶灯饰为浪漫空间增添细腻光影。","tags":["米白","多彩花艺","花园意境"]},"old_money":{"original":"🔸配色：深邃黑为底，鎏金搭配香槟花艺，光影高级\n🔸材质：巨型鎏金水晶吊灯、流动金色布幔、香槟团状花艺、镜面通道、成排蜡烛\n🔸风格：殿堂级鎏金奢华婚礼，恢弘大气，电影感十足","summary":"深色空间衬托鎏金灯饰与香槟色花艺，以有层次的光影营造优雅、浓郁的宴会氛围。","tags":["深色","鎏金","香槟"]},"korean":{"original":"🔸配色：纯白花艺搭配鎏金水晶，黑色背景凸显高级质感\n🔸材质：多层大型鎏金水晶吊灯、饱满白色花艺、飘逸白纱、镜面地面\n🔸风格：欧式水晶宫殿婚礼，璀璨梦幻，沉浸式奢华浪漫","summary":"纯白花艺与水晶灯饰相映，干净的色彩和细致的光影呈现精致、浪漫的婚礼氛围。","tags":["纯白","鎏金","水晶"]}};
+function detailDescription(work){
+  const known=editorialDescriptions[work.id];
+  if(known && work.description===known.original) return '<p class="detail-summary">'+escape(known.summary)+'</p><div class="detail-tags">'+known.tags.map(t=>'<span>'+escape(t)+'</span>').join('')+'</div>';
+  return '<p class="detail-summary">'+escape(work.description || work.subtitle || '')+'</p>';
+}
+function letterCard(){
+  return '<article class="work-card letter-card"><a class="letter-card-link" href="letter.html"><span class="letter-kicker">A LETTER FROM ENWAN</span><h3>致客户的一封信</h3><p>把繁琐交给我们，<br>把幸福留给你们。</p><span class="letter-read">阅读来信 →</span></a></article>';
+}
+function moreCases(work){
+  const related=works.filter(w=>w.id!==work.id&&w.cover).slice(0,3);
+  return '<section class="detail-related" aria-labelledby="related-title"><div class="related-heading"><p class="overline">MORE CASES &amp; LETTER</p><h2 id="related-title">更多婚礼案例与一封来信</h2><p>探索更多婚礼风格，也读一封来自恩万的真诚来信。</p></div><div class="work-grid related-grid">'+related.map(card).join('')+letterCard()+'</div></section>';
+}
+
 function filterBar() {
   const filters = [{ id:'all', name:'全部作品' }, ...categories];
   return '<div class="filter-bar" role="group" aria-label="筛选婚礼风格">' +
@@ -185,7 +200,7 @@ function filterBar() {
 function grid() {
   const list = works.filter(w => activeFilter === 'all' || w.category === activeFilter);
   if (!list.length) return '<p class="state-note">此风格尚未发布婚礼作品。</p>';
-  return '<div class="work-grid">' + list.map(card).join('') + '</div>';
+  return '<div class="work-grid">' + list.map(card).join('') + (activeFilter==='all'?letterCard():'') + '</div>';
 }
 function home(){
   const slides=heroList();
@@ -213,15 +228,15 @@ function detail(work) {
     '<img class="detail-feature" src="' + source(work.cover) + '" alt="' + escape(work.title) +
     '" data-photo="0" tabindex="0" role="button" aria-label="打开主封面大图">' +
     '<div class="detail-header"><div><p class="overline">' + escape(styleName(work.category)) + '</p>' +
-    '<h1>' + escape(work.title) + '</h1><p>' + escape(work.description || work.subtitle || '') +
-    '</p><div class="detail-cta"><button type="button" class="button subtle fav-button-detail" data-favorite="'+escape(work.id)+'">'+(isFav(work.id)?'♥ 已收藏':'♡ 收藏作品')+'</button><button type="button" class="button solid" data-wechat>加微信咨询 →</button></div></div><span class="detail-count">' + images.length + ' PHOTOS</span></div>';
-  if (!work.details.length) return body + '</section>';
+    '<h1>' + escape(work.title) + '</h1>' + detailDescription(work) +
+    '<div class="detail-cta"><button type="button" class="button subtle fav-button-detail" data-favorite="'+escape(work.id)+'">'+(isFav(work.id)?'♥ 已收藏':'♡ 收藏作品')+'</button><button type="button" class="button solid" data-wechat>加微信咨询 →</button></div></div><span class="detail-count">' + images.length + ' PHOTOS</span></div>';
+  if (!work.details.length) return body + moreCases(work) + '</section>';
   const photoGrid = work.details.map((item, index) =>
     '<button type="button" data-photo="' + (index + 1) + '" aria-label="查看第' + (index + 2) + '张婚礼照片">' +
-    '<img loading="lazy" src="' + thumb(item.src) + '" alt="' + escape(item.alt || (work.title + '细节照片')) + '"></button>'
+    '<img loading="lazy" decoding="async" src="' + source(item.src) + '" alt="' + escape(item.alt || (work.title + '细节照片')) + '"></button>'
   ).join('');
   return body + '<div class="details-heading"><p class="overline">WEDDING DETAILS</p><h2>婚礼现场细节</h2></div>' +
-    '<div class="photo-grid">' + photoGrid + '</div></section>';
+    '<div class="photo-grid">' + photoGrid + '</div>' + moreCases(work) + '</section>';
 }
 function favoritesPage(){
   const saved=works.filter(w=>favorites.includes(w.id));
