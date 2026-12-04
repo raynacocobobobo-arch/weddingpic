@@ -183,12 +183,17 @@ function detailDescription(work){
   if(known && work.description===known.original) return '<p class="detail-summary">'+escape(known.summary)+'</p><div class="detail-tags">'+known.tags.map(t=>'<span>'+escape(t)+'</span>').join('')+'</div>';
   return '<p class="detail-summary">'+escape(work.description || work.subtitle || '')+'</p>';
 }
-function letterCard(){
-  return '<article class="work-card letter-card"><a class="letter-card-link" href="letter.html"><span class="letter-kicker">A LETTER FROM ENWAN</span><h3>致客户的一封信</h3><p>把繁琐交给我们，<br>把幸福留给你们。</p><span class="letter-read">阅读来信 →</span></a></article>';
+function letterSection(){
+  return '<section class="section-wrap letter-section" aria-labelledby="letter-title">'+
+    '<div class="section-heading"><div><p class="overline">A LETTER FROM ENWAN</p><h2 id="letter-title">致客户的一封信</h2></div></div>'+
+    '<a class="letter-section-link" href="letter.html"><div class="letter-section-copy"><p class="letter-section-message">把繁琐交给我们，<br>把幸福留给你们。</p>'+
+    '<p class="letter-section-summary">一对一婚礼管家、自有专业团队、透明报价，从婚前筹备到婚后服务，让结婚更省心。</p><span class="letter-read">阅读来信 →</span></div>'+
+    '<span class="letter-envelope" aria-hidden="true"><svg viewBox="0 0 180 120" fill="none" xmlns="http://www.w3.org/2000/svg"><rect x="10" y="15" width="160" height="92" rx="4" fill="#fffaf2" stroke="#c5a47a" stroke-width="1.5"/><path d="M12 105 72 55M168 105 108 55" stroke="#c5a47a" stroke-width="1.3"/><path d="M12 18 90 74 168 18" fill="#f1e4d2" stroke="#c5a47a" stroke-width="1.5"/><circle cx="90" cy="73" r="13" fill="#a77c46"/><circle cx="90" cy="73" r="10" stroke="#e8d4b8"/><ellipse cx="86" cy="72" rx="5" ry="4" stroke="#fff1d9" transform="rotate(-25 86 72)"/><ellipse cx="94" cy="72" rx="5" ry="4" stroke="#fff1d9" transform="rotate(25 94 72)"/></svg></span></a></section>';
 }
 function moreCases(work){
-  const related=works.filter(w=>w.id!==work.id&&w.cover).slice(0,3);
-  return '<section class="detail-related" aria-labelledby="related-title"><div class="related-heading"><p class="overline">MORE CASES &amp; LETTER</p><h2 id="related-title">更多婚礼案例与一封来信</h2><p>探索更多婚礼风格，也读一封来自恩万的真诚来信。</p></div><div class="work-grid related-grid">'+related.map(card).join('')+letterCard()+'</div></section>';
+  const related=works.filter(w=>w.id!==work.id&&w.cover).slice(0,4);
+  if(!related.length)return '';
+  return '<section class="detail-related" aria-labelledby="related-title"><div class="related-heading"><p class="overline">MORE WEDDING CASES</p><h2 id="related-title">更多婚礼作品</h2></div><div class="work-grid related-grid">'+related.map(card).join('')+'</div></section>';
 }
 
 function filterBar() {
@@ -200,26 +205,26 @@ function filterBar() {
 function grid() {
   const list = works.filter(w => activeFilter === 'all' || w.category === activeFilter);
   if (!list.length) return '<p class="state-note">此风格尚未发布婚礼作品。</p>';
-  return '<div class="work-grid">' + list.map(card).join('') + (activeFilter==='all'?letterCard():'') + '</div>';
+  return '<div class="work-grid">' + list.map(card).join('') + '</div>';
 }
 function home(){
   const slides=heroList();
   if(heroIndex>=slides.length)heroIndex=0;
   const hero=slides.length?'<div data-home-hero>'+heroMarkup(slides[heroIndex],heroIndex,slides.length)+'</div>':'';
   const trust='<section class="trust-bar" aria-label="服务介绍">' +
-    '<div class="trust-item"><strong>11年</strong><span>婚礼影像积累</span></div>' +
-    '<div class="trust-item"><strong>4种风格</strong><span>纪实 · 时尚 · 唯美 · AI</span></div>' +
-    '<div class="trust-item"><strong>当日快剪</strong><span>婚礼现场快速出片</span></div>' +
-    '<div class="trust-item"><strong>任丘本地</strong><span>团队上门拍摄</span></div></section>';
+    '<div class="trust-item"><strong>一对一服务</strong><span>专属婚礼管家</span></div>' +
+    '<div class="trust-item"><strong>自有团队</strong><span>一体化婚礼服务</span></div>' +
+    '<div class="trust-item"><strong>透明报价</strong><span>费用提前确认</span></div>' +
+    '<div class="trust-item"><strong>全程负责</strong><span>婚后持续服务</span></div></section>';
   return hero+trust+'<section class="section-wrap"><div class="section-heading"><div>' +
     '<p class="overline">THE COLLECTION</p><h2>婚礼作品</h2>' +
-    '<p>不同风格、不同区域，记录每一场婚礼的布置细节。</p></div>' +
-    '<a href="#works" class="more-link">全部作品 →</a></div>'+filterBar()+grid()+'</section>';
+    '<p>探索不同婚礼风格，找到属于你们的婚礼灵感。</p></div>' +
+    '<a href="#works" class="more-link">全部作品 →</a></div>'+filterBar()+grid()+'</section>'+letterSection();
 }
 function listing() {
   return '<section class="section-wrap"><div class="section-heading"><div>' +
     '<p class="overline">ENWAN WEDDING</p><h2>全部婚礼作品</h2><p>选择风格，浏览现场布置与细节。</p>' +
-    '</div></div>' + filterBar() + grid() + '</section>';
+    '</div></div>' + filterBar() + grid() + '</section>'+letterSection();
 }
 function detail(work) {
   const images = [{ src: work.cover, alt: work.title }, ...work.details];
@@ -230,13 +235,13 @@ function detail(work) {
     '<div class="detail-header"><div><p class="overline">' + escape(styleName(work.category)) + '</p>' +
     '<h1>' + escape(work.title) + '</h1>' + detailDescription(work) +
     '<div class="detail-cta"><button type="button" class="button subtle fav-button-detail" data-favorite="'+escape(work.id)+'">'+(isFav(work.id)?'♥ 已收藏':'♡ 收藏作品')+'</button><button type="button" class="button solid" data-wechat>加微信咨询 →</button></div></div><span class="detail-count">' + images.length + ' PHOTOS</span></div>';
-  if (!work.details.length) return body + moreCases(work) + '</section>';
+  if (!work.details.length) return body + moreCases(work) + '</section>'+letterSection();
   const photoGrid = work.details.map((item, index) =>
     '<button type="button" data-photo="' + (index + 1) + '" aria-label="查看第' + (index + 2) + '张婚礼照片">' +
     '<img loading="lazy" decoding="async" src="' + source(item.src) + '" alt="' + escape(item.alt || (work.title + '细节照片')) + '"></button>'
   ).join('');
   return body + '<div class="details-heading"><p class="overline">WEDDING DETAILS</p><h2>婚礼现场细节</h2></div>' +
-    '<div class="photo-grid">' + photoGrid + '</div>' + moreCases(work) + '</section>';
+    '<div class="photo-grid">' + photoGrid + '</div>' + moreCases(work) + '</section>'+letterSection();
 }
 function favoritesPage(){
   const saved=works.filter(w=>favorites.includes(w.id));
