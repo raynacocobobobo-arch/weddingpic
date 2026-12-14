@@ -20,10 +20,10 @@ class WeeklyReceiptTests(unittest.TestCase):
                 with client.session_transaction() as s: data=dict(data,csrf=s["csrf"])
                 return client.post(path,data=data,follow_redirects=True)
             at=lambda t: datetime.fromisoformat(t).replace(tzinfo=core.TZ)
-            self.assertEqual(h.cutoff_for(at("2030-01-13T19:59")).isoformat(),"2030-01-13T20:00:00+08:00")
-            self.assertEqual(h.cutoff_for(at("2030-01-13T20:00")).isoformat(),"2030-01-20T20:00:00+08:00")
+            self.assertEqual(h.cutoff_for(at("2030-01-13T20:59")).isoformat(),"2030-01-13T21:00:00+08:00")
+            self.assertEqual(h.cutoff_for(at("2030-01-13T21:00")).isoformat(),"2030-01-20T21:00:00+08:00")
             raw=b"\xff\xd8\xffsynthetic"
-            with patch("core.now",return_value=at("2030-01-13T19:59")):
+            with patch("core.now",return_value=at("2030-01-13T20:59")):
                 client.get("/demo/chef",follow_redirects=True)
                 form={"action":"purchase","op_token":"one","name":["猪肉"],"unit":["斤"],"qty":["2"],"amount":["50"],"attachment":(io.BytesIO(raw),"proof.jpg")}
                 self.assertEqual(post("/purchases",form).status_code,200)
@@ -37,18 +37,18 @@ class WeeklyReceiptTests(unittest.TestCase):
             primary,recovery=h.roots(folder)
             self.assertEqual((primary/name).read_bytes(),raw)
             self.assertEqual((recovery/name).read_bytes(),raw)
-            h.run(folder,now=at("2030-01-13T19:59"))
+            h.run(folder,now=at("2030-01-13T20:59"))
             with core.connect(folder/"meal.db") as c:
                 self.assertEqual(c.execute("SELECT COUNT(*) FROM weekly_batches").fetchone()[0],0)
             messages=[]
             def fail(payload):
                 messages.append(payload);return False
-            h.run(folder,fail,at("2030-01-13T20:00"))
+            h.run(folder,fail,at("2030-01-13T21:00"))
             self.assertTrue((primary/name).exists())
             def success(payload):
                 messages.append(payload);return True
-            h.run(folder,success,at("2030-01-13T20:01"))
-            h.run(folder,success,at("2030-01-13T20:02"))
+            h.run(folder,success,at("2030-01-13T21:01"))
+            h.run(folder,success,at("2030-01-13T21:02"))
             self.assertEqual(len(messages),2)
             self.assertEqual(messages[0]["key"],messages[1]["key"])
             self.assertEqual(messages[0]["person"],"demo-manager")
