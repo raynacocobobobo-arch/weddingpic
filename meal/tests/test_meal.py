@@ -82,6 +82,28 @@ class CoreTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 core.reopen_month(self.db,"2030-01","m","已收款")
 
+    def test_cost_breakdown_and_single_manager_payment(self):
+        with patch("core.now",return_value=clock()):
+            core.save_menu(self.db,"2030-01-07","lunch",{"meat":"鸡腿","rice":"米饭"},False,False,"m")
+            core.publish_week(self.db,"2030-01-07","m")
+            core.order(self.db,"a","2030-01-07","lunch",{"meat":2,"rice":2},False,"a")
+            for slot,category,amount in [("lunch","meat",400),("monthly","record",150),("monthly","condiment",20),("monthly","gas",30),("monthly","equipment",40),("monthly","common",10)]:
+                self.db.execute("INSERT INTO costs(day,slot,category,amount) VALUES(?,?,?,?)",("2030-01-07",slot,category,amount))
+            p=core.preview(self.db,"2030-01")
+            self.assertEqual(p["issues"],[])
+            x=p["costs"]
+            self.assertEqual(x["common_parts"],{"condiment":20,"gas":30,"equipment":40,"other":10})
+            self.assertEqual(x["common"],200)
+            self.assertEqual(x["actual_cost"],750)
+            self.assertEqual(x["charge"],800)
+            self.assertEqual(x["difference"],50)
+        with patch("core.now",return_value=clock("2030-02-01")):
+            core.close_month(self.db,"2030-01","m")
+            with self.assertRaises(ValueError): core.mark_paid(self.db,"2030-01","a","a",True)
+            core.mark_paid(self.db,"2030-01","a","a",True,"银行到账记录")
+            self.assertEqual(self.db.execute("SELECT paid FROM bills WHERE person='a'").fetchone()[0],1)
+            self.assertIn("本人确认",self.db.execute("SELECT detail FROM audit WHERE action='bill.paid'").fetchone()[0])
+
     def test_late_pending(self):
         with patch("core.now",return_value=clock()):
             core.save_menu(self.db,"2030-01-07","lunch",{"meat":"鸡腿"},False,False,"m")
