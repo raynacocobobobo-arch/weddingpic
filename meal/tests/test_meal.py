@@ -1,4 +1,6 @@
 import base64
+import io
+from types import SimpleNamespace
 import hashlib
 import hmac
 import json
@@ -250,6 +252,25 @@ class WebTests(unittest.TestCase):
         return self.client.post(path,data=data,follow_redirects=True)
     def role(self,role):
         self.assertEqual(self.client.get("/demo/"+role,follow_redirects=True).status_code,200)
+    def test_transient_receipt_ocr(self):
+        self.role("chef")
+        with self.client.session_transaction() as session:
+            headers={"X-CSRF-Token":session["csrf"]}
+        img=b"\xff\xd8\xfftest"
+        with patch("app.subprocess.run",return_value=SimpleNamespace(stdout="猪肉\n合计 60.00\n".encode())) as run:
+            r=self.client.post("/receipt/recognize",data=img,content_type="image/jpeg",headers=headers)
+            self.assertEqual(r.status_code,200)
+            self.assertEqual(r.json["total"],"60.00")
+            self.assertEqual(run.call_args.kwargs["input"],img)
+            self.assertEqual(list((Path(self.tmp.name)/"uploads").iterdir()),[])
+        self.assertEqual(self.client.post("/receipt/recognize",data=img,content_type="image/jpeg").status_code,403)
+        self.assertEqual(self.post("/purchases",{"attachment":(io.BytesIO(img),"receipt.jpg"),"op_token":"old","total":"60"}).status_code,400)
+        self.assertEqual(list((Path(self.tmp.name)/"uploads").iterdir()),[])
+        self.role("employee")
+        with self.client.session_transaction() as session:
+            headers={"X-CSRF-Token":session["csrf"]}
+        self.assertEqual(self.client.post("/receipt/recognize",data=img,content_type="image/jpeg",headers=headers).status_code,403)
+
     def test_pages_roles(self):
         with patch("core.now",return_value=clock()):
             self.role("employee")
