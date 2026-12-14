@@ -17,7 +17,11 @@ from werkzeug.exceptions import HTTPException
 import core
 
 ROOT = Path(__file__).resolve().parent
-ROLES = {"chef","finance","manager"}
+ROLES = {"chef","manager"}
+
+def normalize_roles(roles):
+    # The old finance mapping is an alias, not a separate account or permission set.
+    return sorted(({"manager" if r=="finance" else r for r in roles}) & ROLES)
 TAGS = ["味道不错","太咸","太淡","太油","太辣","份量偏少","想换换菜品"]
 
 def create_app(config=None):
@@ -92,7 +96,7 @@ def create_app(config=None):
             if not isinstance(uid,str) or not re.fullmatch(r"[A-Za-z0-9_.:@-]{1,100}",uid): return None
             if not isinstance(name,str) or not 1<=len(name.strip())<=80: return None
             if not isinstance(roles,list) or not all(isinstance(r,str) for r in roles): return None
-            return {"id":uid,"name":name.strip(),"roles":sorted(set(roles)&ROLES)}
+            return {"id":uid,"name":name.strip(),"roles":normalize_roles(roles)}
         except (KeyError,ValueError,TypeError,UnicodeError): return None
 
     @app.before_request
@@ -102,7 +106,8 @@ def create_app(config=None):
             if request.remote_addr not in ("127.0.0.1","::1"): abort(403)
             if request.endpoint=="demo_login": return
             mode=session.get("demo_role","employee")
-            identity={"id":"demo-"+mode,"name":{"employee":"演示员工","chef":"演示厨师","finance":"演示财务","manager":"演示管理"}[mode],
+            if mode=="finance": mode="manager"
+            identity={"id":"demo-"+mode,"name":{"employee":"演示员工","chef":"演示厨师","manager":"演示财务与管理"}[mode],
                       "roles":[] if mode=="employee" else [mode]}
         else:
             identity=gateway_identity()
@@ -147,16 +152,17 @@ def create_app(config=None):
     @app.get("/health")
     def health():
         db().execute("SELECT 1")
-        return {"ok":True,"version":"2.0.0-dev"}
+        return {"ok":True,"version":"2.1.0-dev"}
 
     @app.get("/demo/<role>")
     def demo_login(role):
-        if not app.config["DEMO"] or role not in ROLES|{"employee"}: abort(404)
+        if not app.config["DEMO"] or role not in ROLES|{"employee","finance"}: abort(404)
+        if role=="finance": role="manager"
         session.clear()
         session["demo_role"]=role
         session["uid"]="demo-"+role
         session["csrf"]=secrets.token_urlsafe(32)
-        return redirect(url_for("employee"))
+        return redirect(url_for("home"))
 
     def date_arg():
         return core.valid_day(request.args.get("day",core.today()))
@@ -187,6 +193,12 @@ def create_app(config=None):
         return result
 
     @app.get("/")
+    def home():
+        if "manager" in g.user["roles"]: return redirect(url_for("manage"))
+        if "chef" in g.user["roles"]: return redirect(url_for("kitchen"))
+        return employee()
+
+    @app.get("/eat")
     def employee():
         day=date_arg()
         person=g.user["id"]
@@ -211,12 +223,32 @@ def create_app(config=None):
                 flash("已订餐" if state=="booked" else "已提交补餐申请")
         return redirect(url_for("employee",day=day))
 
+    def calendar(center,staff=False):
+        # Previous/current/next week; only one selected date expanded.
+        mid=date.fromisoformat(center)
+        first=mid-timedelta(days=7)
+        days=[(first+timedelta(days=i)).isoformat() for i in range(21)]
+        cells=[]
+        for d in days:
+            statuses=[]
+            for s in core.SLOTS:
+                m=core.get_menu(db(),d,s)
+                if not m or (not staff and not m["published"]): status="empty"
+                elif m["closed"]: status="closed"
+                elif m["published"]: status="published"
+                else: status="draft"
+                statuses.append(status)
+            cells.append({"day":d,"statuses":statuses,"today":d==core.today()})
+        return days,cells
+
     @app.get("/menus")
     def menus():
         start=week_start()
-        days=[(date.fromisoformat(start)+timedelta(days=i)).isoformat() for i in range(7)]
-        data={d:{s:core.get_menu(db(),d,s) for s in core.SLOTS} for d in days}
-        return page("menus",week=start,days=days,data=data,
+        days,cells=calendar(start)
+        day=core.valid_day(request.args.get("day",core.today() if core.today() in days else start))
+        if day not in days: day=start
+        data={s:core.get_menu(db(),day,s) for s in core.SLOTS}
+        return page("menus",week=start,days=days,cells=cells,day=day,data=data,
                     prev=(date.fromisoformat(start)-timedelta(days=7)).isoformat(),
                     next=(date.fromisoformat(start)+timedelta(days=7)).isoformat())
 
@@ -261,11 +293,12 @@ def create_app(config=None):
         day=core.valid_day(request.args.get("day",start if start>=core.today() else core.today()))
         slot=request.args.get("slot","lunch")
         if slot not in core.SLOTS: abort(400)
-        days=[(date.fromisoformat(start)+timedelta(days=i)).isoformat() for i in range(7)]
-        if day not in days: day=days[0]
+        days,cells=calendar(start,staff=True)
+        if day not in days: day=start
+        selected_week=(date.fromisoformat(day)-timedelta(days=date.fromisoformat(day).weekday())).isoformat()
         library={k:[r[0] for r in db().execute("SELECT name FROM dishes WHERE category=? ORDER BY name",(k,))] for k in core.CATS}
         data={d:{s:core.get_menu(db(),d,s) for s in core.SLOTS} for d in days}
-        return page("edit_menus",week=start,day=day,slot=slot,days=days,data=data,library=library,
+        return page("edit_menus",week=start,selected_week=selected_week,day=day,slot=slot,days=days,cells=cells,data=data,library=library,
                     menu=core.get_menu(db(),day,slot),
                     prev=(date.fromisoformat(start)-timedelta(days=7)).isoformat(),
                     next=(date.fromisoformat(start)+timedelta(days=7)).isoformat())
@@ -273,8 +306,9 @@ def create_app(config=None):
     @app.post("/kitchen/menus")
     def save_menu():
         require("chef","manager")
-        start=core.valid_day(request.form["week"])
+        center=core.valid_day(request.form["week"])
         day=core.valid_day(request.form["day"])
+        start=(date.fromisoformat(day)-timedelta(days=date.fromisoformat(day).weekday())).isoformat()
         slot=request.form["slot"]
         with write() as c:
             action=request.form.get("action","save")
@@ -310,13 +344,13 @@ def create_app(config=None):
                 core.save_menu(c,day,slot,{k:request.form.get(k,"") for k in core.CATS},
                                request.form.get("closed")=="1",request.form.get("save_common")=="1",g.user["id"])
                 flash("菜单已保存")
-        return redirect(url_for("edit_menus",week=start,day=day,slot=slot))
+        return redirect(url_for("edit_menus",week=center,day=day,slot=slot))
 
     def cost_input(prefix=""):
         day=core.valid_day(request.form[prefix+"cost_day"])
         category=request.form[prefix+"category"]
         slot=request.form.get(prefix+"slot","lunch")
-        if category in ("common","record"): slot="monthly"
+        if category in ("common","record","condiment","gas","equipment"): slot="monthly"
         elif category not in core.CATS or core.CATS[category][2] is not None or slot not in core.SLOTS:
             raise ValueError("费用类别错误")
         return day,slot,category,core.cents(request.form[prefix+"cost_amount"])
@@ -336,7 +370,7 @@ def create_app(config=None):
 
     @app.get("/purchases")
     def purchases():
-        require("chef","finance","manager")
+        require("chef","manager")
         month=core.valid_month(request.args.get("month",core.today()[:7]))
         a,b=core.month_days(month)
         receipts=db().execute("""SELECT r.*,COALESCE((SELECT SUM(amount) FROM costs WHERE receipt=r.id AND void=0),0) allocated
@@ -349,13 +383,13 @@ def create_app(config=None):
 
     @app.post("/purchases")
     def purchase():
-        require("chef","manager","finance")
+        require("chef","manager")
         attachment=None
         try:
             with write() as c:
                 action=request.form.get("action","new")
                 if action=="void":
-                    require("finance","manager")
+                    require("manager")
                     cid=int(request.form["id"])
                     r=c.execute("SELECT * FROM costs WHERE id=? AND void=0",(cid,)).fetchone()
                     if not r: raise ValueError("费用不存在")
@@ -363,7 +397,7 @@ def create_app(config=None):
                     c.execute("UPDATE costs SET void=1 WHERE id=?",(cid,))
                     core.record(c,g.user["id"],"cost.void",cid)
                 elif action=="void_receipt":
-                    require("finance","manager")
+                    require("manager")
                     rid=int(request.form["id"])
                     r=c.execute("SELECT * FROM receipts WHERE id=? AND void=0",(rid,)).fetchone()
                     if not r: raise ValueError("凭证不存在")
@@ -386,7 +420,7 @@ def create_app(config=None):
                         used=c.execute("SELECT COALESCE(SUM(amount),0) FROM costs WHERE receipt=? AND void=0",(rid,)).fetchone()[0]
                         if amount<=0 or used+amount>r["amount"]: raise ValueError("不能超过该凭证未分配金额")
                     elif action=="zero":
-                        if amount!=0 or category in ("record","common") or not note: raise ValueError("零成本须说明原因")
+                        if amount!=0 or category in ("record","common","condiment","gas","equipment") or not note: raise ValueError("零成本须说明原因")
                         rid=None
                     else:
                         purchase_day=core.valid_day(request.form["purchase_day"])
@@ -461,21 +495,49 @@ def create_app(config=None):
                 FROM feedback f JOIN people p ON p.id=f.person ORDER BY f.id DESC LIMIT 100""").fetchall()
         return page("inbox",rows=[dict(r,tags=json.loads(r["tags"])) for r in rows])
 
+    @app.get("/costs")
+    def cost_overview():
+        require("chef","manager")
+        month=core.valid_month(request.args.get("month",core.today()[:7]))
+        result,closed=core.month_result(db(),month)
+        proposal=db().execute("SELECT * FROM salary_requests WHERE month=?",(month,)).fetchone()
+        return page("costs",month=month,result=result,closed=closed,proposal=proposal)
+
+    @app.get("/api/costs")
+    def cost_api():
+        require("chef","manager")
+        month=core.valid_month(request.args.get("month",core.today()[:7]))
+        result,closed=core.month_result(db(),month)
+        return {"month":month,"closed":closed,"costs":result["costs"],"issues":result["issues"]}
+
+    @app.post("/costs/salary")
+    def salary():
+        require("chef","manager")
+        month=core.valid_month(request.form["month"])
+        amount=core.cents(request.form["amount"])
+        with write() as c:
+            if "manager" in g.user["roles"]:
+                core.confirm_salary(c,month,amount,g.user["id"])
+                flash("已确认本月工资并计入公共成本")
+            else:
+                core.submit_salary(c,month,amount,g.user["id"])
+                flash("已提交工资，等待财务管理确认")
+        return redirect(url_for("cost_overview",month=month))
+
     @app.get("/manage")
     def manage():
-        require("finance","manager")
+        require("manager")
         month=core.valid_month(request.args.get("month",core.today()[:7]))
-        row=db().execute("SELECT payload FROM closings WHERE month=?",(month,)).fetchone()
-        result=json.loads(row["payload"]) if row else core.preview(db(),month)
+        result,closed=core.month_result(db(),month)
         bills={r["person"]:dict(r) for r in db().execute("SELECT * FROM bills WHERE month=?",(month,))}
-        return page("manage",month=month,closed=bool(row),result=result,bills=bills,
+        return page("manage",month=month,closed=closed,result=result,bills=bills,
                     received=sum(r["total"] for r in bills.values() if r["paid"]),
                     any_paid=any(r["paid"] for r in bills.values()),
                     config={**{k:core.setting(db(),k) for k in core.DEFAULTS},"salary_cents": (db().execute("SELECT value FROM settings WHERE key=?",("salary:"+month,)).fetchone() or [core.setting(db(),"salary_cents")])[0]})
 
     @app.post("/manage/close")
     def close_month():
-        require("finance","manager")
+        require("manager")
         month=core.valid_month(request.form["month"])
         if request.form.get("confirm")!="1": raise ValueError("请确认锁定账单")
         with write() as c: core.close_month(c,month,g.user["id"])
@@ -493,10 +555,10 @@ def create_app(config=None):
 
     @app.post("/manage/paid")
     def paid():
-        require("finance","manager")
+        require("manager")
         month=core.valid_month(request.form["month"])
         with write() as c:
-            core.mark_paid(c,month,request.form["person"],g.user["id"],request.form["paid"]=="1")
+            core.mark_paid(c,month,request.form["person"],g.user["id"],request.form["paid"]=="1",request.form.get("reason",""))
         flash("收款状态已更新")
         return redirect(url_for("manage",month=month))
 
@@ -512,9 +574,6 @@ def create_app(config=None):
                 c.execute("UPDATE settings SET value=? WHERE key=?",(v,k))
             for k in ("rice_cents","bun_cents","bread_cents"):
                 c.execute("UPDATE settings SET value=? WHERE key=?",(str(core.cents(request.form[k])),k))
-            salary=core.cents(request.form["salary"])
-            c.execute("INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                      ("salary:"+month,str(salary)))
             core.record(c,g.user["id"],"settings.update",month)
         flash("设置已保存")
         return redirect(url_for("manage",month=month))
@@ -527,7 +586,7 @@ def create_app(config=None):
 
     @app.get("/manage/export")
     def export():
-        require("finance","manager")
+        require("manager")
         import csv,io
         month=core.valid_month(request.args.get("month",core.today()[:7]))
         rows=db().execute("SELECT * FROM bills WHERE month=? ORDER BY name",(month,)).fetchall()
