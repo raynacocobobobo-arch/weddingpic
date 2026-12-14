@@ -49,6 +49,12 @@ def create_app(config=None):
     uploads.mkdir(exist_ok=True)
     with core.connect(folder/"meal.db") as db:
         core.initialize(db)
+        live=os.environ.get("MEAL_GO_LIVE","")
+        if live:
+            core.valid_day(live)
+            old=core.setting(db,"go_live")
+            if old and old!=live: raise RuntimeError("MEAL_GO_LIVE must not change after initialization")
+            db.execute("UPDATE settings SET value=? WHERE key=\'go_live\'",(live,))
     app.jinja_env.globals.update(money=core.money,qty=core.quantity,cats=core.CATS,slots=core.SLOTS,tags=TAGS)
 
     def db():
@@ -351,6 +357,7 @@ def create_app(config=None):
                     core.check_open(c,day)
                     if amount<0: raise ValueError("金额错误")
                     note=request.form.get("note","").strip()[:200]
+                    if action not in ("allocate","zero","new"): raise ValueError("无效采购操作")
                     if action=="allocate":
                         rid=int(request.form["receipt"])
                         r=c.execute("SELECT * FROM receipts WHERE id=? AND void=0",(rid,)).fetchone()
@@ -433,7 +440,7 @@ def create_app(config=None):
         bills={r["person"]:dict(r) for r in db().execute("SELECT * FROM bills WHERE month=?",(month,))}
         return page("manage",month=month,closed=bool(row),result=result,bills=bills,
                     received=sum(r["total"] for r in bills.values() if r["paid"]),
-                    config={k:core.setting(db(),k) for k in core.DEFAULTS})
+                    config={**{k:core.setting(db(),k) for k in core.DEFAULTS},"salary_cents": (db().execute("SELECT value FROM settings WHERE key=?",("salary:"+month,)).fetchone() or [core.setting(db(),"salary_cents")])[0]})
 
     @app.post("/manage/close")
     def close_month():
