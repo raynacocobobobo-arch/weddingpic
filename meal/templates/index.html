@@ -140,7 +140,7 @@
 {% if historical %}<label>补录原因<input name="reason" maxlength="200" required></label>{% else %}<details><summary>备注（选填）</summary><label>说明<input name="reason" maxlength="200"></label></details>{% endif %}<label class="check"><input type="checkbox" name="free_checked" value="1" required>已确认厨师免费餐用量（或未用餐）</label><button>完成{{ slots[slot] }}并核算</button></form></section><p class="muted">填写实际使用量，系统自动扣库存。完成后订单锁定。</p>{% endif %}
 {% elif page=='receipt_handoff' %}
 <div class="heading"><h1>每周凭证移交</h1><a href="{{ url_for('daily_page') }}">返回日账 ›</a></div>
-<p class="muted">每周日20:00自动整理，下载全部分包后确认保存，系统才清理暂存图片。</p>
+<p class="muted">每周日21:00自动整理，下载全部分包后确认保存，系统才清理暂存图片。</p>
 {% for b in batches %}<section class="panel"><div class="between"><h2>{{ b.cutoff[:10] }} 周汇总</h2><small>{{ '已移交' if b.ack_at else '待归档' }}</small></div>
 <p>{{ b.summary.count }} 笔 · {{ b.summary.photos }} 张 · 有效实付 ¥{{ money(b.summary.total) }}</p>
 {% if not b.ack_at %}{% for n in range(1,b.parts+1) %}<a class="orderrow" href="{{ url_for('receipt_handoff_download',bid=b.id,part=n) }}"><span>下载 {{ n }}/{{ b.parts }} 分包</span><small>{{ '已下载' if n in b.downloaded else 'ZIP' }}</small></a>{% endfor %}
