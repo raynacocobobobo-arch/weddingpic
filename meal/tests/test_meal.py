@@ -128,15 +128,35 @@ class WebTests(unittest.TestCase):
         self.assertEqual(self.client.post("/feedback",data={"body":"test"}).status_code,403)
         self.assertEqual(self.post("/feedback",{"body":"清淡一点","anonymous":"1"}).status_code,200)
         self.role("chef")
-        for p in ("/","/kitchen","/kitchen/menus","/purchases","/feedback/inbox"):
+        for p in ("/eat","/kitchen","/kitchen/menus","/purchases","/feedback/inbox","/costs","/api/costs"):
             self.assertEqual(self.client.get(p).status_code,200,p)
         self.assertIn("匿名员工",self.client.get("/feedback/inbox").get_data(as_text=True))
         self.role("finance")
-        for p in ("/","/ledger","/manage","/purchases"):
+        for p in ("/eat","/ledger","/manage","/purchases","/costs"):
             self.assertEqual(self.client.get(p).status_code,200,p)
-        self.assertEqual(self.client.get("/manage/audit").status_code,403)
+        self.assertEqual(self.client.get("/manage/audit").status_code,200)
         self.role("manager")
         self.assertEqual(self.client.get("/manage/audit").status_code,200)
+
+    def test_workspace_calendar_and_salary(self):
+        with patch("core.now",return_value=clock()):
+            self.role("chef")
+            self.assertTrue(self.client.get("/").location.endswith("/kitchen"))
+            page=self.client.get("/kitchen/menus").get_data(as_text=True)
+            self.assertEqual(page.count('class="cal-day '),21)
+            self.assertEqual(self.post("/costs/salary",{"month":"2030-01","amount":"4000"}).status_code,200)
+            self.assertFalse(self.client.get("/api/costs?month=2030-01").json["costs"]["salary_confirmed"])
+            self.role("finance")
+            self.assertTrue(self.client.get("/").location.endswith("/manage"))
+            self.assertEqual(self.post("/costs/salary",{"month":"2030-01","amount":"4000"}).status_code,200)
+            manager=self.client.get("/api/costs?month=2030-01").json
+            self.assertEqual(manager["costs"]["salary"],400000)
+            self.role("chef")
+            self.assertEqual(self.client.get("/api/costs?month=2030-01").json,manager)
+            self.role("employee")
+            self.assertEqual(self.client.get("/menus").get_data(as_text=True).count('class="cal-day '),21)
+            self.assertEqual(self.client.get("/api/costs").status_code,403)
+            self.assertEqual(self.post("/costs/salary",{"month":"2030-01","amount":"1"}).status_code,403)
 
     def test_web_order_flow(self):
         with patch("core.now",return_value=clock()):
