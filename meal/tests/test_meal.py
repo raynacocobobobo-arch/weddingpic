@@ -165,6 +165,57 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(p["total"],700)
             self.assertEqual(p["costs"]["difference"],0)
 
+    def test_historical_meal_replay_and_correction(self):
+        with patch("core.now",return_value=clock()):
+            item=self.purchase("p1","猪肉","10",10000)
+            self.menu(core.today(),"lunch",{"meat":"红烧肉"})
+            core.order(self.db,"a",core.today(),"lunch",{"meat":2},False,"a")
+            self.menu("2030-01-08","lunch",{"meat":"红烧肉"})
+            core.order(self.db,"b","2030-01-08","lunch",{"meat":2},False,"b")
+        with patch("core.now",return_value=clock("2030-01-08")):
+            self.purchase("p2","猪肉","10",20000)
+        with patch("core.now",return_value=clock("2030-01-08","12:00")):
+            inventory.finish_meal(self.db,"l2",core.today(),"lunch",[dict(item=item,qty="6",category="meat")],{},"","m")
+            self.assertEqual(inventory.get_item(self.db,item)["value"],21000)
+            self.db.commit()
+            with self.assertRaises(ValueError):
+                with self.db: inventory.finish_meal(self.db,"too-much","2030-01-07","lunch",[dict(item=item,qty="11",category="meat")],{},"漏登","m",historical=True)
+            self.assertEqual(inventory.get_item(self.db,item)["value"],21000)
+            self.assertFalse(self.db.execute("SELECT 1 FROM stock_events WHERE token='too-much'").fetchone())
+            inventory.finish_meal(self.db,"l1","2030-01-07","lunch",[dict(item=item,qty="5",category="meat")],{},"漏登","m",historical=True)
+            self.assertEqual(inventory.get_item(self.db,item)["quantity"],9000)
+            self.assertEqual(inventory.get_item(self.db,item)["value"],15000)
+            self.assertEqual(inventory.daily(self.db,"2030-01-07")["lunch"],5000)
+            self.assertEqual(inventory.daily(self.db,"2030-01-08")["lunch"],10000)
+            self.assertEqual(core.preview(self.db,"2030-01")["issues"],[])
+            inventory.reopen_meal(self.db,"2030-01-07","lunch","undo","用量有误","m")
+            self.assertEqual(inventory.get_item(self.db,item)["value"],21000)
+            self.assertEqual(inventory.daily(self.db,"2030-01-07")["lunch"],0)
+            oid=self.db.execute("SELECT id FROM orders WHERE person='a'").fetchone()[0]
+            core.correct_order(self.db,oid,{"meat":4},"实际两份","m")
+            inventory.finish_meal(self.db,"l1b","2030-01-07","lunch",[dict(item=item,qty="4",category="meat")],{},"更正后补录","m",historical=True)
+            self.assertEqual(core.preview(self.db,"2030-01")["issues"],[])
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM stock_revisions").fetchone()[0],3)
+        with patch("core.now",return_value=clock("2030-02-01")):
+            p=core.close_month(self.db,"2030-01","m")
+            self.assertEqual(p["total"],p["costs"]["actual_cost"])
+            with self.assertRaises(ValueError): inventory.reopen_meal(self.db,"2030-01-07","lunch","locked","测试","m")
+
+    def test_missing_ingredient_not_bypassed_by_note(self):
+        with patch("core.now",return_value=clock()):
+            self.menu(core.today(),"lunch",{"meat":"红烧肉"})
+            core.order(self.db,"a",core.today(),"lunch",{"meat":2},False,"a")
+        with patch("core.now",return_value=clock(hour="12:00")):
+            with self.assertRaisesRegex(ValueError,"缺少食材"):
+                inventory.finish_meal(self.db,"l",core.today(),"lunch",[],{},"随意说明","m")
+
+    def test_salary_baseline_and_reversal(self):
+        self.db.execute("INSERT INTO settings VALUES('salary_base:2030-02','420000')")
+        self.assertEqual(core.salary_base(self.db,"2030-01"),400000)
+        self.assertEqual(core.salary_base(self.db,"2030-03"),420000)
+        with self.assertRaisesRegex(ValueError,"撤销收款"):
+            core.mark_paid(self.db,"2030-01","a","m",False)
+
     def test_salary_ack(self):
         with patch("core.now",return_value=clock()):
             core.acknowledge_salary(self.db,"2030-01","chef",400000,"disputed","请核对")
@@ -220,6 +271,8 @@ class WebTests(unittest.TestCase):
                 ids=[str(conn.execute("SELECT id FROM stock_items WHERE name=?",(n,)).fetchone()[0]) for n in ("鸡腿","大米")]
             self.assertEqual(self.post("/kitchen/use",{"day":"2030-01-07","slot":"lunch","op_token":"meal","item":ids,"qty":["1","1"],"category":["meat","rice"],"free_checked":"1"}).status_code,200)
             self.role("employee")
+            self.assertIn("本餐已结束",self.client.get("/eat?slot=lunch").get_data(as_text=True))
+            self.assertNotIn("申请补餐",self.client.get("/eat?slot=lunch").get_data(as_text=True).split('data-key="dinner"')[0])
             ledger=self.client.get("/ledger").get_data(as_text=True)
             self.assertIn("酱香鸡腿",ledger)
             self.assertIn("11.00",ledger)
