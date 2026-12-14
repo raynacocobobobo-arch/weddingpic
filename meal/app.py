@@ -1,0 +1,511 @@
+"""Enwan meal web application. No independent production accounts."""
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import time
+from contextlib import contextmanager
+from datetime import date, timedelta
+from pathlib import Path
+
+from flask import Flask, abort, flash, g, redirect, render_template, request, send_from_directory, session, url_for
+from werkzeug.middleware.proxy_fix import ProxyFix
+from werkzeug.exceptions import HTTPException
+import core
+
+ROOT = Path(__file__).resolve().parent
+ROLES = {"chef","finance","manager"}
+TAGS = ["味道不错","太咸","太淡","太油","太辣","份量偏少","想换换菜品"]
+
+def create_app(config=None):
+    app=Flask(__name__)
+    demo=os.environ.get("MEAL_DEMO")=="1"
+    app.config.update(
+        SECRET_KEY=os.environ.get("MEAL_SECRET_KEY",""),
+        GATEWAY_KEY=os.environ.get("MEAL_GATEWAY_KEY",""),
+        DATA_DIR=os.environ.get("MEAL_DATA_DIR",str(ROOT/"data")),
+        DEMO=demo, SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax",
+        SESSION_COOKIE_SECURE=not demo, SESSION_COOKIE_NAME="enwan_meal_v2",
+        MAX_CONTENT_LENGTH=12*1024*1024,
+    )
+    if config: app.config.update(config)
+    if app.config["DEMO"]:
+        app.config["SECRET_KEY"]=app.config["SECRET_KEY"] or secrets.token_hex(32)
+        app.config["SESSION_COOKIE_SECURE"]=False
+    else:
+        if len(app.config["SECRET_KEY"])<32 or len(app.config["GATEWAY_KEY"])<32:
+            raise RuntimeError("Production requires separate MEAL_SECRET_KEY and MEAL_GATEWAY_KEY (>=32 chars)")
+        if app.config["SECRET_KEY"]==app.config["GATEWAY_KEY"]:
+            raise RuntimeError("Use distinct secrets")
+    # Enable only when the private upstream is protected by the company reverse proxy.
+    if os.environ.get("MEAL_PROXY_PREFIX")=="1":
+        app.wsgi_app=ProxyFix(app.wsgi_app,x_prefix=1,x_proto=1)
+    folder=Path(app.config["DATA_DIR"])
+    folder.mkdir(parents=True,exist_ok=True)
+    uploads=folder/"uploads"
+    uploads.mkdir(exist_ok=True)
+    with core.connect(folder/"meal.db") as db:
+        core.initialize(db)
+    app.jinja_env.globals.update(money=core.money,qty=core.quantity,cats=core.CATS,slots=core.SLOTS,tags=TAGS)
+
+    def db():
+        if "db" not in g: g.db=core.connect(folder/"meal.db")
+        return g.db
+
+    @app.teardown_appcontext
+    def teardown(exc):
+        conn=g.pop("db",None)
+        if conn: conn.close()
+
+    @contextmanager
+    def write():
+        conn=db()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield conn
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+
+    def gateway_identity():
+        raw=request.headers.get("X-Meal-Identity","")
+        sig=request.headers.get("X-Meal-Signature","")
+        if not raw or len(raw)>4096 or not re.fullmatch(r"[0-9a-f]{64}",sig):
+            return None
+        expected=hmac.new(app.config["GATEWAY_KEY"].encode(),raw.encode(),hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected,sig): return None
+        try:
+            data=json.loads(base64.urlsafe_b64decode(raw+"="*((-len(raw))%4)))
+            uid=data["sub"]; name=data["name"]; roles=data["roles"]; exp=data["exp"]
+            if data["aud"]!="enwan-meal" or data.get("active") is not True: return None
+            if type(exp) is not int or not time.time()-5<=exp<=time.time()+90: return None
+            if not isinstance(uid,str) or not re.fullmatch(r"[A-Za-z0-9_.:@-]{1,100}",uid): return None
+            if not isinstance(name,str) or not 1<=len(name.strip())<=80: return None
+            if not isinstance(roles,list) or not all(isinstance(r,str) for r in roles): return None
+            return {"id":uid,"name":name.strip(),"roles":sorted(set(roles)&ROLES)}
+        except (KeyError,ValueError,TypeError,UnicodeError): return None
+
+    @app.before_request
+    def auth():
+        if request.endpoint in ("health","static"): return
+        if app.config["DEMO"]:
+            if request.remote_addr not in ("127.0.0.1","::1"): abort(403)
+            if request.endpoint=="demo_login": return
+            mode=session.get("demo_role","employee")
+            identity={"id":"demo-"+mode,"name":{"employee":"演示员工","chef":"演示厨师","finance":"演示财务","manager":"演示管理"}[mode],
+                      "roles":[] if mode=="employee" else [mode]}
+        else:
+            identity=gateway_identity()
+            if not identity: abort(401,"请从公司工作台进入餐厅")
+        g.user=identity
+        if session.get("uid")!=identity["id"]:
+            session.clear()
+            session["uid"]=identity["id"]
+            session["csrf"]=secrets.token_urlsafe(32)
+        if request.method=="POST":
+            if not hmac.compare_digest(str(request.form.get("csrf","")),str(session.get("csrf","!"))):
+                abort(403,"页面已失效，请刷新重试")
+        # Stable identity from gateway, roles are never stored in the employee database.
+        conn=db()
+        old=conn.execute("SELECT name FROM people WHERE id=?",(identity["id"],)).fetchone()
+        if not old or old["name"]!=identity["name"]:
+            with write() as c:
+                c.execute("INSERT INTO people VALUES(?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name",
+                          (identity["id"],identity["name"]))
+
+    @app.after_request
+    def security(response):
+        response.headers["X-Content-Type-Options"]="nosniff"
+        response.headers["X-Frame-Options"]="SAMEORIGIN"
+        response.headers["Referrer-Policy"]="same-origin"
+        response.headers["Cache-Control"]="no-store"
+        response.headers["Content-Security-Policy"]="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; form-action 'self'; frame-ancestors 'self'; base-uri 'none'"
+        return response
+
+    def require(*roles):
+        if not set(g.user["roles"]).intersection(roles): abort(403)
+
+    def page(name,**kwargs):
+        return render_template("index.html",page=name,user=g.user,csrf=session["csrf"],
+                               demo=app.config["DEMO"],today=core.today(),**kwargs)
+
+    def home_url():
+        return os.environ.get("MEAL_WORKBENCH_URL","/")
+
+    app.jinja_env.globals["workbench"]=home_url
+
+    @app.get("/health")
+    def health():
+        db().execute("SELECT 1")
+        return {"ok":True,"version":"2.0.0-dev"}
+
+    @app.get("/demo/<role>")
+    def demo_login(role):
+        if not app.config["DEMO"] or role not in ROLES|{"employee"}: abort(404)
+        session.clear()
+        session["demo_role"]=role
+        session["uid"]="demo-"+role
+        session["csrf"]=secrets.token_urlsafe(32)
+        return redirect(url_for("employee"))
+
+    def date_arg():
+        return core.valid_day(request.args.get("day",core.today()))
+
+    def week_start():
+        s=date.fromisoformat(core.valid_day(request.args.get("week",core.today())))
+        return (s-timedelta(days=s.weekday())).isoformat()
+
+    def order_view(day,person):
+        result=[]
+        pref=db().execute("SELECT items FROM preferences WHERE person=?",(person,)).fetchone()
+        defaults=json.loads(pref["items"]) if pref else {}
+        for slot in core.SLOTS:
+            menu=core.get_menu(db(),day,slot)
+            if not menu or not menu["published"]:
+                result.append({"slot":slot,"menu":None})
+                continue
+            r=db().execute("SELECT * FROM orders WHERE day=? AND slot=? AND person=?",(day,slot,person)).fetchone()
+            order=dict(r,items=json.loads(r["items"])) if r and r["state"]!="cancelled" else None
+            selected={k:v["q"] for k,v in order["items"].items()} if order else defaults
+            amounts={k:selected.get(k, 0 if defaults else (2 if k in ("meat","veg","rice","noodle","special","soup","bun") else 0)) for k in menu["items"]}
+            if not any(amounts.values()) and amounts:
+                k=next(iter(amounts)); amounts[k]=2
+            result.append({"slot":slot,"menu":menu,"order":order,"amounts":amounts,
+                           "late":core.now()>=core.cutoff(db(),day,slot),
+                           "cutoff":core.setting(db(),slot+"_cutoff")})
+        return result
+
+    @app.get("/")
+    def employee():
+        day=date_arg()
+        person=g.user["id"]
+        result=core.preview(db(),core.today()[:7])
+        own=next((p for p in result["rows"] if p["person"]==person),None)
+        return page("employee",day=day,meals=order_view(day,person),own=own,
+                    tomorrow=(date.fromisoformat(core.today())+timedelta(days=1)).isoformat())
+
+    @app.post("/order")
+    def order():
+        day=core.valid_day(request.form["day"])
+        slot=request.form["slot"]
+        with write() as c:
+            if request.form.get("action")=="cancel":
+                core.cancel(c,g.user["id"],day,slot,g.user["id"])
+                flash("已取消订餐")
+            else:
+                menu=core.get_menu(c,day,slot)
+                if not menu: raise ValueError("菜单不存在")
+                amounts={k:core.half_units(request.form.get("q_"+k,"0")) for k in menu["items"]}
+                state=core.order(c,g.user["id"],day,slot,amounts,request.form.get("takeaway")=="1",g.user["id"])
+                flash("已订餐" if state=="booked" else "已提交补餐申请")
+        return redirect(url_for("employee",day=day))
+
+    @app.get("/menus")
+    def menus():
+        start=week_start()
+        days=[(date.fromisoformat(start)+timedelta(days=i)).isoformat() for i in range(7)]
+        data={d:{s:core.get_menu(db(),d,s) for s in core.SLOTS} for d in days}
+        return page("menus",week=start,days=days,data=data,
+                    prev=(date.fromisoformat(start)-timedelta(days=7)).isoformat(),
+                    next=(date.fromisoformat(start)+timedelta(days=7)).isoformat())
+
+    @app.get("/kitchen")
+    def kitchen():
+        require("chef","manager")
+        day=date_arg()
+        data={}
+        for s in core.SLOTS:
+            rows=db().execute("""SELECT o.*,p.name FROM orders o JOIN people p ON p.id=o.person
+                 WHERE day=? AND slot=? AND state IN ('booked','pending') ORDER BY state,p.name""",(day,s)).fetchall()
+            orders=[dict(r,items=json.loads(r["items"])) for r in rows]
+            totals={}
+            for r in orders:
+                if r["state"]!="booked": continue
+                for k,item in r["items"].items(): totals[k]=totals.get(k,0)+item["q"]
+            data[s]={"menu":core.get_menu(db(),day,s),"orders":orders,"totals":totals,
+                     "count":sum(r["state"]=="booked" for r in orders),
+                     "takeaway":sum(r["state"]=="booked" and r["takeaway"] for r in orders)}
+        return page("kitchen",day=day,data=data)
+
+    @app.post("/kitchen/review")
+    def review():
+        require("chef","manager")
+        oid=int(request.form["id"])
+        with write() as c:
+            r=c.execute("SELECT * FROM orders WHERE id=?",(oid,)).fetchone()
+            if not r: raise ValueError("订单不存在")
+            action=request.form.get("action")
+            if action=="cancel":
+                core.cancel(c,r["person"],r["day"],r["slot"],g.user["id"],staff=True)
+            elif action in ("approve","reject"):
+                core.approve(c,oid,g.user["id"],action=="approve")
+            else: raise ValueError("操作错误")
+        flash("已处理")
+        return redirect(url_for("kitchen",day=r["day"]))
+
+    @app.get("/kitchen/menus")
+    def edit_menus():
+        require("chef","manager")
+        start=week_start()
+        day=core.valid_day(request.args.get("day",start if start>=core.today() else core.today()))
+        slot=request.args.get("slot","lunch")
+        if slot not in core.SLOTS: abort(400)
+        days=[(date.fromisoformat(start)+timedelta(days=i)).isoformat() for i in range(7)]
+        if day not in days: day=days[0]
+        library={k:[r[0] for r in db().execute("SELECT name FROM dishes WHERE category=? ORDER BY name",(k,))] for k in core.CATS}
+        data={d:{s:core.get_menu(db(),d,s) for s in core.SLOTS} for d in days}
+        return page("edit_menus",week=start,day=day,slot=slot,days=days,data=data,library=library,
+                    menu=core.get_menu(db(),day,slot),
+                    prev=(date.fromisoformat(start)-timedelta(days=7)).isoformat(),
+                    next=(date.fromisoformat(start)+timedelta(days=7)).isoformat())
+
+    @app.post("/kitchen/menus")
+    def save_menu():
+        require("chef","manager")
+        start=core.valid_day(request.form["week"])
+        day=core.valid_day(request.form["day"])
+        slot=request.form["slot"]
+        with write() as c:
+            action=request.form.get("action","save")
+            if action=="publish":
+                core.publish_week(c,start,g.user["id"])
+                flash("本周已发布的菜单对员工可见")
+            elif action=="copy":
+                source=(date.fromisoformat(day)-timedelta(days=7)).isoformat()
+                old=core.get_menu(c,source,slot)
+                if not old: raise ValueError("上周没有该餐次菜单")
+                core.save_menu(c,day,slot,old["items"],old["closed"],False,g.user["id"])
+                flash("已复制上周同一餐次")
+            else:
+                core.save_menu(c,day,slot,{k:request.form.get(k,"") for k in core.CATS},
+                               request.form.get("closed")=="1",request.form.get("save_common")=="1",g.user["id"])
+                flash("菜单已保存")
+        return redirect(url_for("edit_menus",week=start,day=day,slot=slot))
+
+    def cost_input():
+        day=core.valid_day(request.form["cost_day"])
+        category=request.form["category"]
+        slot=request.form.get("slot","lunch")
+        if category in ("common","record"): slot="monthly"
+        elif category not in core.CATS or core.CATS[category][2] is not None or slot not in core.SLOTS:
+            raise ValueError("费用类别错误")
+        return day,slot,category,core.cents(request.form["cost_amount"])
+
+    def save_attachment():
+        f=request.files.get("attachment")
+        if not f or not f.filename: return None
+        data=f.read(10*1024*1024+1)
+        if len(data)>10*1024*1024: raise ValueError("凭证不能超过10MB")
+        if data.startswith(b"\xff\xd8\xff"): ext=".jpg"
+        elif data.startswith(b"\x89PNG\r\n\x1a\n"): ext=".png"
+        elif data.startswith(b"RIFF") and data[8:12]==b"WEBP": ext=".webp"
+        else: raise ValueError("凭证仅支持 JPG、PNG、WebP 图片")
+        name=secrets.token_hex(20)+ext
+        (uploads/name).write_bytes(data)
+        return name
+
+    @app.get("/purchases")
+    def purchases():
+        require("chef","finance","manager")
+        month=core.valid_month(request.args.get("month",core.today()[:7]))
+        a,b=core.month_days(month)
+        receipts=db().execute("""SELECT r.*,COALESCE((SELECT SUM(amount) FROM costs WHERE receipt=r.id AND void=0),0) allocated
+                         FROM receipts r WHERE r.day>=? AND r.day<? AND r.void=0 ORDER BY r.day DESC,r.id DESC""",(a,b)).fetchall()
+        carry=db().execute("""SELECT r.*,COALESCE((SELECT SUM(amount) FROM costs WHERE receipt=r.id AND void=0),0) allocated
+                         FROM receipts r WHERE r.void=0 AND r.amount>COALESCE((SELECT SUM(amount) FROM costs WHERE receipt=r.id AND void=0),0)
+                         ORDER BY r.day DESC LIMIT 200""").fetchall()
+        costs=db().execute("SELECT * FROM costs WHERE day>=? AND day<? AND void=0 ORDER BY day DESC,id DESC",(a,b)).fetchall()
+        return page("purchases",month=month,receipts=receipts,carry=carry,costs=costs)
+
+    @app.post("/purchases")
+    def purchase():
+        require("chef","manager","finance")
+        attachment=None
+        try:
+            with write() as c:
+                action=request.form.get("action","new")
+                if action=="void":
+                    require("finance","manager")
+                    cid=int(request.form["id"])
+                    r=c.execute("SELECT * FROM costs WHERE id=? AND void=0",(cid,)).fetchone()
+                    if not r: raise ValueError("费用不存在")
+                    core.check_open(c,r["day"])
+                    c.execute("UPDATE costs SET void=1 WHERE id=?",(cid,))
+                    core.record(c,g.user["id"],"cost.void",cid)
+                elif action=="void_receipt":
+                    require("finance","manager")
+                    rid=int(request.form["id"])
+                    r=c.execute("SELECT * FROM receipts WHERE id=? AND void=0",(rid,)).fetchone()
+                    if not r: raise ValueError("凭证不存在")
+                    core.check_open(c,r["day"])
+                    if c.execute("SELECT 1 FROM costs WHERE receipt=? AND void=0",(rid,)).fetchone():
+                        raise ValueError("先作废关联费用")
+                    c.execute("UPDATE receipts SET void=1 WHERE id=?",(rid,))
+                    core.record(c,g.user["id"],"receipt.void",rid)
+                else:
+                    day,slot,category,amount=cost_input()
+                    core.check_open(c,day)
+                    if amount<0: raise ValueError("金额错误")
+                    note=request.form.get("note","").strip()[:200]
+                    if action=="allocate":
+                        rid=int(request.form["receipt"])
+                        r=c.execute("SELECT * FROM receipts WHERE id=? AND void=0",(rid,)).fetchone()
+                        if not r: raise ValueError("采购凭证不存在")
+                        used=c.execute("SELECT COALESCE(SUM(amount),0) FROM costs WHERE receipt=? AND void=0",(rid,)).fetchone()[0]
+                        if amount<=0 or used+amount>r["amount"]: raise ValueError("不能超过该凭证未分配金额")
+                    elif action=="zero":
+                        if amount!=0 or category in ("record","common") or not note: raise ValueError("零成本须说明原因")
+                        rid=None
+                    else:
+                        purchase_day=core.valid_day(request.form["purchase_day"])
+                        core.check_open(c,purchase_day)
+                        total=core.cents(request.form["total"])
+                        description=request.form.get("description","").strip()
+                        if not description or len(description)>200 or total<=0 or amount>total:
+                            raise ValueError("采购金额或内容错误")
+                        attachment=save_attachment()
+                        rid=c.execute("INSERT INTO receipts(day,amount,description,attachment,actor,created) VALUES(?,?,?,?,?,?)",
+                                  (purchase_day,total,description,attachment,g.user["id"],core.stamp())).lastrowid
+                    if amount or action=="zero":
+                        c.execute("INSERT INTO costs(receipt,day,slot,category,amount,note) VALUES(?,?,?,?,?,?)",
+                                  (rid,day,slot,category,amount,note))
+                    core.record(c,g.user["id"],"purchase."+action,rid)
+            flash("已保存")
+        except BaseException:
+            if attachment: (uploads/attachment).unlink(missing_ok=True)
+            raise
+        return redirect(url_for("purchases"))
+
+    @app.get("/receipt/<int:rid>")
+    def receipt(rid):
+        r=db().execute("SELECT attachment FROM receipts WHERE id=? AND void=0",(rid,)).fetchone()
+        if not r or not r["attachment"]: abort(404)
+        return send_from_directory(uploads,r["attachment"])
+
+    @app.get("/ledger")
+    def ledger():
+        month=core.valid_month(request.args.get("month",core.today()[:7]))
+        a,b=core.month_days(month)
+        closed=db().execute("SELECT 1 FROM closings WHERE month=?",(month,)).fetchone()
+        bill=db().execute("SELECT * FROM bills WHERE month=? AND person=?",(month,g.user["id"])).fetchone()
+        own=dict(bill,details=json.loads(bill["details"])) if bill else None
+        if not closed:
+            own=next((p for p in core.preview(db(),month)["rows"] if p["person"]==g.user["id"]),None)
+        history=db().execute("SELECT month,total,paid FROM bills WHERE person=? ORDER BY month DESC",(g.user["id"],)).fetchall()
+        public=db().execute("SELECT id,day,description,amount,attachment FROM receipts WHERE day>=? AND day<? AND void=0 ORDER BY day DESC",(a,b)).fetchall()
+        return page("ledger",month=month,closed=bool(closed),own=own,history=history,public=public)
+
+    @app.get("/feedback")
+    def feedback():
+        return page("feedback")
+
+    @app.post("/feedback")
+    def submit_feedback():
+        tags=[x for x in request.form.getlist("tags") if x in TAGS]
+        body=request.form.get("body","").strip()
+        if not tags and not body: raise ValueError("请填写建议")
+        if len(body)>500: raise ValueError("建议不超过500字")
+        with write() as c:
+            count=c.execute("SELECT COUNT(*) FROM feedback WHERE person=? AND created>=?",(g.user["id"],core.today())).fetchone()[0]
+            if count>=5: raise ValueError("今日建议提交次数已达上限")
+            c.execute("INSERT INTO feedback(person,anonymous,tags,body,created) VALUES(?,?,?,?,?)",
+                      (g.user["id"],int(request.form.get("anonymous")=="1"),core.dump(tags),body,core.stamp()))
+        flash("已提交，谢谢你的建议")
+        return redirect(url_for("employee"))
+
+    @app.get("/feedback/inbox")
+    def inbox():
+        require("chef","manager")
+        rows=db().execute("""SELECT f.created,f.tags,f.body,CASE WHEN f.anonymous=1 THEN '匿名员工' ELSE p.name END name
+                FROM feedback f JOIN people p ON p.id=f.person ORDER BY f.id DESC LIMIT 100""").fetchall()
+        return page("inbox",rows=[dict(r,tags=json.loads(r["tags"])) for r in rows])
+
+    @app.get("/manage")
+    def manage():
+        require("finance","manager")
+        month=core.valid_month(request.args.get("month",core.today()[:7]))
+        row=db().execute("SELECT payload FROM closings WHERE month=?",(month,)).fetchone()
+        result=json.loads(row["payload"]) if row else core.preview(db(),month)
+        bills={r["person"]:dict(r) for r in db().execute("SELECT * FROM bills WHERE month=?",(month,))}
+        return page("manage",month=month,closed=bool(row),result=result,bills=bills,
+                    received=sum(r["total"] for r in bills.values() if r["paid"]),
+                    config={k:core.setting(db(),k) for k in core.DEFAULTS})
+
+    @app.post("/manage/close")
+    def close_month():
+        require("finance","manager")
+        month=core.valid_month(request.form["month"])
+        if request.form.get("confirm")!="1": raise ValueError("请确认锁定账单")
+        with write() as c: core.close_month(c,month,g.user["id"])
+        flash("账单已发布并锁定")
+        return redirect(url_for("manage",month=month))
+
+    @app.post("/manage/paid")
+    def paid():
+        require("finance","manager")
+        month=core.valid_month(request.form["month"])
+        with write() as c:
+            core.mark_paid(c,month,request.form["person"],g.user["id"],request.form["paid"]=="1")
+        flash("收款状态已更新")
+        return redirect(url_for("manage",month=month))
+
+    @app.post("/manage/settings")
+    def settings():
+        require("manager")
+        month=core.valid_month(request.form.get("month",core.today()[:7]))
+        with write() as c:
+            core.check_open(c,month+"-01" if not core.setting(c,"go_live").startswith(month) else core.setting(c,"go_live"))
+            for k in ("lunch_cutoff","dinner_cutoff"):
+                v=request.form[k]
+                if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d",v): raise ValueError("时间格式错误")
+                c.execute("UPDATE settings SET value=? WHERE key=?",(v,k))
+            for k in ("rice_cents","bun_cents","bread_cents"):
+                c.execute("UPDATE settings SET value=? WHERE key=?",(str(core.cents(request.form[k])),k))
+            salary=core.cents(request.form["salary"])
+            c.execute("INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                      ("salary:"+month,str(salary)))
+            core.record(c,g.user["id"],"settings.update",month)
+        flash("设置已保存")
+        return redirect(url_for("manage",month=month))
+
+    @app.get("/manage/audit")
+    def audit():
+        require("manager")
+        rows=db().execute("SELECT a.*,p.name FROM audit a LEFT JOIN people p ON p.id=a.actor ORDER BY a.id DESC LIMIT 200").fetchall()
+        return page("audit",rows=rows)
+
+    @app.get("/manage/export")
+    def export():
+        require("finance","manager")
+        import csv,io
+        month=core.valid_month(request.args.get("month",core.today()[:7]))
+        rows=db().execute("SELECT * FROM bills WHERE month=? ORDER BY name",(month,)).fetchall()
+        if not db().execute("SELECT 1 FROM closings WHERE month=?",(month,)).fetchone(): raise ValueError("请先完成月结")
+        out=io.StringIO()
+        w=csv.writer(out)
+        w.writerow(["月份","员工","食材餐费","公共成本","应收","收款"])
+        for r in rows:
+            name=r["name"]
+            if name.startswith(("=","+","-","@","\t","\r")): name="'"+name
+            w.writerow([month,name,core.money(r["food"]),core.money(r["common"]),core.money(r["total"]),"已收" if r["paid"] else "待收"])
+        return app.response_class("\ufeff"+out.getvalue(),mimetype="text/csv",
+            headers={"Content-Disposition":"attachment; filename=meal-"+month+".csv"})
+
+    @app.errorhandler(ValueError)
+    def invalid(e):
+        if hasattr(g,"user"): return page("error",message=str(e)),400
+        return str(e),400
+
+    @app.errorhandler(HTTPException)
+    def http_error(e):
+        if hasattr(g,"user"): return page("error",message=e.description),e.code
+        return render_template("error.html",message=e.description),e.code
+
+    return app
+
+if __name__=="__main__":
+    create_app().run(host="127.0.0.1",port=int(os.environ.get("MEAL_PORT","8087")),debug=False)
