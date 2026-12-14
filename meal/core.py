@@ -46,7 +46,7 @@ CREATE TABLE IF NOT EXISTS receipts(id INTEGER PRIMARY KEY, day TEXT NOT NULL,
  attachment TEXT, actor TEXT NOT NULL, created TEXT NOT NULL, void INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS costs(id INTEGER PRIMARY KEY, receipt INTEGER REFERENCES receipts(id),
  day TEXT NOT NULL,slot TEXT NOT NULL,category TEXT NOT NULL,
- amount INTEGER NOT NULL CHECK(amount>0), note TEXT NOT NULL DEFAULT '',
+ amount INTEGER NOT NULL CHECK(amount>=0), note TEXT NOT NULL DEFAULT '',
  void INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS closings(month TEXT PRIMARY KEY,payload TEXT NOT NULL,
  actor TEXT NOT NULL,created TEXT NOT NULL);
@@ -158,6 +158,7 @@ def save_menu(db,day,slot,items,closed,save_common,actor):
     check_open(db,day)
     if slot not in SLOTS: raise ValueError("餐次错误")
     if day<today(): raise ValueError("不能更改历史菜单")
+    if now()>=cutoff(db,day,slot): raise ValueError("订餐已截止，不能修改菜单")
     cleaned={k:v.strip() for k,v in items.items() if k in CATS and v.strip()}
     if any(len(x)>160 for x in cleaned.values()): raise ValueError("菜名过长")
     old=get_menu(db,day,slot)
@@ -184,8 +185,11 @@ def publish_week(db,start,actor):
     check_open(db,start)
     end=(date.fromisoformat(start)+timedelta(days=7)).isoformat()
     rs=db.execute("SELECT * FROM menus WHERE day>=? AND day<? AND day>=?",(start,end,today())).fetchall()
-    if not rs: raise ValueError("本周尚无菜单")
-    db.execute("UPDATE menus SET published=1 WHERE day>=? AND day<? AND day>=?",(start,end,today()))
+    ready=[r for r in rs if now()<cutoff(db,r["day"],r["slot"])]
+    if not ready: raise ValueError("本周尚无可发布菜单")
+    for r in ready:
+        check_open(db,r["day"])
+        db.execute("UPDATE menus SET published=1 WHERE day=? AND slot=?",(r["day"],r["slot"]))
     record(db,actor,"menu.publish",start)
 
 def order(db,person,day,slot,amounts,takeaway,actor):
@@ -267,7 +271,8 @@ def preview(db,month):
             else:
                 pools.setdefault((o["day"],o["slot"],k),[]).append((p,detail))
     cost_map={}
-    common=int(setting(db,"salary_cents"))
+    salary=db.execute("SELECT value FROM settings WHERE key=?",("salary:"+month,)).fetchone()
+    common=int(salary[0] if salary else setting(db,"salary_cents"))
     # Salary is explicit monthly setting; other common costs are actual booked costs.
     if common<0: raise ValueError("工资参数错误")
     for c in db.execute("SELECT * FROM costs WHERE day>=? AND day<? AND void=0",(a,b)):
