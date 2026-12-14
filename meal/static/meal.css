@@ -20,3 +20,5 @@
 @media(max-height:760px){.use-entry{padding:3px 0}.use-entry label input,.use-entry label select{min-height:35px}.batch-actions{padding:5px 0}}
 
 .page-batch main{padding-bottom:calc(130px + env(safe-area-inset-bottom))}.batch-actions{position:fixed;bottom:calc(51px + env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);width:min(100%,860px);padding:7px 12px;background:#fff;z-index:4;border-top:1px solid var(--line)}.recipe-select{display:flex;align-items:center;gap:8px;font-size:12px;margin:5px 0}.recipe-select select{flex:1;min-width:0}.page-batch .panel{margin-bottom:5px}
+
+.dot.booked{background:#277b43}.dot.pending{background:#d5a349}.legend{flex-wrap:wrap}.meal-overview{grid-template-columns:repeat(2,minmax(0,1fr))}.page-manage .mini-grid>div{padding:7px}.page-manage .mini-grid strong{font-size:17px}.orderrow details{min-width:0}.page-kitchen .orderrow form{max-width:100%}.page-use form[data-historical] [data-inline-buy]{display:none!important}
