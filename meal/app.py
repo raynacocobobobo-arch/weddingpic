@@ -15,6 +15,7 @@ from flask import Flask, abort, flash, g, redirect, render_template, request, se
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.exceptions import HTTPException
 import core
+import inventory
 
 ROOT = Path(__file__).resolve().parent
 ROLES = {"chef","manager"}
@@ -53,13 +54,17 @@ def create_app(config=None):
     uploads.mkdir(exist_ok=True)
     with closing(core.connect(folder/"meal.db")) as db, db:
         core.initialize(db)
+        if not db.execute("SELECT 1 FROM settings WHERE key='v23_stock_ready'").fetchone():
+            if any(db.execute("SELECT 1 FROM "+table+" LIMIT 1").fetchone() for table in ("receipts","orders","menus","closings","costs")):
+                raise RuntimeError("V2.3 requires a fresh isolated data directory; archive V2.2 first")
+            db.execute("INSERT INTO settings VALUES('v23_stock_ready','1')")
         live=os.environ.get("MEAL_GO_LIVE","")
         if live:
             core.valid_day(live)
             old=core.setting(db,"go_live")
             if old and old!=live: raise RuntimeError("MEAL_GO_LIVE must not change after initialization")
             db.execute("UPDATE settings SET value=? WHERE key=\'go_live\'",(live,))
-    app.jinja_env.globals.update(money=core.money,qty=core.quantity,cats=core.CATS,slots=core.SLOTS,tags=TAGS)
+    app.jinja_env.globals.update(money=core.money,qty=core.quantity,cats=core.CATS,slots=core.SLOTS,tags=TAGS,stockqty=inventory.show_qty,units=inventory.UNITS,opcats=inventory.OPERATING)
 
     def db():
         if "db" not in g: g.db=core.connect(folder/"meal.db")
@@ -142,7 +147,7 @@ def create_app(config=None):
 
     def page(name,**kwargs):
         return render_template("index.html",page=name,user=g.user,csrf=session["csrf"],
-                               demo=app.config["DEMO"],today=core.today(),**kwargs)
+                               demo=app.config["DEMO"],today=core.today(),op_token=secrets.token_urlsafe(24),**kwargs)
 
     def home_url():
         return os.environ.get("MEAL_WORKBENCH_URL","/")
@@ -152,7 +157,7 @@ def create_app(config=None):
     @app.get("/health")
     def health():
         db().execute("SELECT 1")
-        return {"ok":True,"version":"2.2.0-dev"}
+        return {"ok":True,"version":"2.3.0-dev"}
 
     @app.get("/demo/<role>")
     def demo_login(role):
@@ -204,7 +209,7 @@ def create_app(config=None):
         person=g.user["id"]
         result=core.preview(db(),core.today()[:7])
         own=next((p for p in result["rows"] if p["person"]==person),None)
-        return page("employee",day=day,meals=order_view(day,person),own=own,
+        return page("employee",day=day,meals=order_view(day,person),own=own,rule=inventory.policy(db(),day[:7]),
                     tomorrow=(date.fromisoformat(core.today())+timedelta(days=1)).isoformat())
 
     @app.post("/order")
@@ -269,7 +274,7 @@ def create_app(config=None):
             data[s]={"menu":core.get_menu(db(),day,s),"orders":orders,"totals":totals,
                      "count":sum(r["state"]=="booked" for r in orders),
                      "takeaway":sum(r["state"]=="booked" and r["takeaway"] for r in orders)}
-        return page("kitchen",day=day,data=data)
+        return page("kitchen",day=day,data=data,actual={r["slot"]:dict(r) for r in db().execute("SELECT * FROM meal_actual WHERE day=?",(day,))},stock=inventory.stock(db()),daily=inventory.daily(db(),day))
 
     @app.post("/kitchen/review")
     def review():
@@ -364,15 +369,6 @@ def create_app(config=None):
                 flash("菜单已保存")
         return redirect(url_for("edit_menus",week=center,day=day,slot=slot))
 
-    def cost_input(prefix=""):
-        day=core.valid_day(request.form[prefix+"cost_day"])
-        category=request.form[prefix+"category"]
-        slot=request.form.get(prefix+"slot","lunch")
-        if category in ("common","record","condiment","gas","equipment"): slot="monthly"
-        elif category not in core.CATS or core.CATS[category][2] is not None or slot not in core.SLOTS:
-            raise ValueError("费用类别错误")
-        return day,slot,category,core.cents(request.form[prefix+"cost_amount"])
-
     def save_attachment():
         f=request.files.get("attachment")
         if not f or not f.filename: return None
@@ -386,18 +382,23 @@ def create_app(config=None):
         (uploads/name).write_bytes(data)
         return name
 
+    def rows_form():
+        ids=request.form.getlist("item")
+        amounts=request.form.getlist("qty")
+        categories=request.form.getlist("category")
+        if len(ids)!=len(amounts) or (categories and len(ids)!=len(categories)) or len(ids)>30: raise ValueError("明细格式错误")
+        rows=[]
+        for i,(item,q) in enumerate(zip(ids,amounts)):
+            if not item and not q: continue
+            if not item or not q: raise ValueError("请完整填写食材及使用数量")
+            rows.append({"item":int(item),"qty":q,"category":categories[i] if categories else ""})
+        return rows
+
     @app.get("/purchases")
     def purchases():
         require("chef","manager")
-        month=core.valid_month(request.args.get("month",core.today()[:7]))
-        a,b=core.month_days(month)
-        receipts=db().execute("""SELECT r.*,COALESCE((SELECT SUM(amount) FROM costs WHERE receipt=r.id AND void=0),0) allocated
-                         FROM receipts r WHERE r.day>=? AND r.day<? AND r.void=0 ORDER BY r.day DESC,r.id DESC""",(a,b)).fetchall()
-        carry=db().execute("""SELECT r.*,COALESCE((SELECT SUM(amount) FROM costs WHERE receipt=r.id AND void=0),0) allocated
-                         FROM receipts r WHERE r.void=0 AND r.amount>COALESCE((SELECT SUM(amount) FROM costs WHERE receipt=r.id AND void=0),0)
-                         ORDER BY r.day DESC LIMIT 200""").fetchall()
-        costs=db().execute("SELECT * FROM costs WHERE day>=? AND day<? AND void=0 ORDER BY day DESC,id DESC",(a,b)).fetchall()
-        return page("purchases",month=month,receipts=receipts,carry=carry,costs=costs)
+        day=date_arg()
+        return page("purchases",day=day,items=[dict(r) for r in db().execute("SELECT * FROM stock_items WHERE kind='raw' ORDER BY name")],daily=inventory.daily(db(),day))
 
     @app.post("/purchases")
     def purchase():
@@ -405,72 +406,119 @@ def create_app(config=None):
         attachment=None
         try:
             with write() as c:
-                action=request.form.get("action","new")
-                if action=="void":
-                    require("manager")
-                    cid=int(request.form["id"])
-                    r=c.execute("SELECT * FROM costs WHERE id=? AND void=0",(cid,)).fetchone()
-                    if not r: raise ValueError("费用不存在")
-                    core.check_open(c,r["day"])
-                    c.execute("UPDATE costs SET void=1 WHERE id=?",(cid,))
-                    core.record(c,g.user["id"],"cost.void",cid)
-                elif action=="void_receipt":
-                    require("manager")
-                    rid=int(request.form["id"])
-                    r=c.execute("SELECT * FROM receipts WHERE id=? AND void=0",(rid,)).fetchone()
-                    if not r: raise ValueError("凭证不存在")
-                    core.check_open(c,r["day"])
-                    if c.execute("SELECT 1 FROM costs WHERE receipt=? AND void=0",(rid,)).fetchone():
-                        raise ValueError("先作废关联费用")
-                    c.execute("UPDATE receipts SET void=1 WHERE id=?",(rid,))
-                    core.record(c,g.user["id"],"receipt.void",rid)
-                else:
-                    day,slot,category,amount=cost_input()
-                    core.check_open(c,day)
-                    if amount<0: raise ValueError("金额错误")
-                    note=request.form.get("note","").strip()[:200]
-                    extras=[]
-                    if action not in ("allocate","zero","new"): raise ValueError("无效采购操作")
-                    if action=="allocate":
-                        rid=int(request.form["receipt"])
-                        r=c.execute("SELECT * FROM receipts WHERE id=? AND void=0",(rid,)).fetchone()
-                        if not r: raise ValueError("采购凭证不存在")
-                        used=c.execute("SELECT COALESCE(SUM(amount),0) FROM costs WHERE receipt=? AND void=0",(rid,)).fetchone()[0]
-                        if amount<=0 or used+amount>r["amount"]: raise ValueError("不能超过该凭证未分配金额")
-                    elif action=="zero":
-                        if amount!=0 or category in ("record","common","condiment","gas","equipment") or not note: raise ValueError("零成本须说明原因")
-                        rid=None
-                    else:
-                        purchase_day=core.valid_day(request.form["purchase_day"])
-                        core.check_open(c,purchase_day)
-                        total=core.cents(request.form["total"])
-                        description=request.form.get("description","").strip()
-                        if not description or len(description)>200 or total<=0 or amount>total:
-                            raise ValueError("采购金额或内容错误")
-                        for prefix in ("extra1_","extra2_"):
-                            if request.form.get(prefix+"cost_amount","").strip():
-                                ed,es,ec,ea=cost_input(prefix)
-                                core.check_open(c,ed)
-                                if ea<=0: raise ValueError("附加明细必须大于0")
-                                extras.append((ed,es,ec,ea,request.form.get(prefix+"note","").strip()[:200]))
-                        if amount+sum(x[3] for x in extras)>total: raise ValueError("各项分配金额超过小票总额")
-                        attachment=save_attachment()
-                        rid=c.execute("INSERT INTO receipts(day,amount,description,attachment,actor,created) VALUES(?,?,?,?,?,?)",
-                                  (purchase_day,total,description,attachment,g.user["id"],core.stamp())).lastrowid
-                    if amount or action=="zero":
-                        c.execute("INSERT INTO costs(receipt,day,slot,category,amount,note) VALUES(?,?,?,?,?,?)",
-                                  (rid,day,slot,category,amount,note))
-                    for ed,es,ec,ea,en in extras:
-                        c.execute("INSERT INTO costs(receipt,day,slot,category,amount,note) VALUES(?,?,?,?,?,?)",(rid,ed,es,ec,ea,en))
-                    core.record(c,g.user["id"],"purchase."+action,rid)
-            flash("已保存")
+                attachment=save_attachment()
+                action=request.form.get("action","purchase")
+                token=request.form["op_token"]
+                total=core.cents(request.form["total"])
+                if action=="expense":
+                    inventory.expense(c,token,core.today(),request.form["expense_category"],total,int(request.form.get("months","1")),request.form["description"].strip(),attachment,g.user["id"])
+                elif action=="purchase":
+                    names=request.form.getlist("name"); us=request.form.getlist("unit"); qs=request.form.getlist("qty"); amounts=request.form.getlist("amount")
+                    if len({len(names),len(us),len(qs),len(amounts)})!=1 or len(names)>30: raise ValueError("采购明细格式错误")
+                    lines=[]
+                    for n,u,q,v in zip(names,us,qs,amounts):
+                        if not n.strip() and not q and not v: continue
+                        lines.append(dict(name=n.strip(),unit=u,qty=q,amount=core.cents(v)))
+                    inventory.purchase(c,token,core.today(),lines,total,attachment,g.user["id"])
+                else: raise ValueError("无效采购操作")
+            flash("已保存，库存及财务流水同步更新")
         except BaseException:
             if attachment: (uploads/attachment).unlink(missing_ok=True)
             raise
         return redirect(url_for("purchases"))
 
+    @app.get("/stock")
+    def stock_page():
+        require("chef","manager")
+        return page("stock",items=inventory.stock(db()),recipes=[dict(r) for r in db().execute("SELECT r.*,i.name,i.unit FROM recipes r JOIN stock_items i ON i.id=r.item ORDER BY i.name")])
+
+    @app.get("/stock/batch")
+    def batch_page():
+        require("chef","manager")
+        recipe=None
+        rid=request.args.get("recipe","")
+        if rid:
+            r=db().execute("SELECT r.*,i.name,i.unit FROM recipes r JOIN stock_items i ON i.id=r.item WHERE r.item=?",(int(rid),)).fetchone()
+            if r: recipe=dict(r,ingredients=json.loads(r["ingredients"]))
+        return page("batch",items=[r for r in inventory.stock(db()) if r["kind"]=="raw"],recipe=recipe)
+
+    @app.post("/stock/batch")
+    def batch_save():
+        require("chef","manager")
+        with write() as c:
+            inventory.make_batch(c,request.form["op_token"],core.today(),request.form["name"],request.form["unit"],request.form["output"],rows_form(),request.form.get("remember")=="1",g.user["id"])
+        flash("制作完成，原料成本已转为成品库存")
+        return redirect(url_for("stock_page"))
+
+    @app.get("/kitchen/use")
+    def use_page():
+        require("chef","manager")
+        day=date_arg();slot=request.args.get("slot","lunch")
+        if slot not in core.SLOTS: abort(400)
+        menu=core.get_menu(db(),day,slot)
+        if not menu or not menu["published"] or menu["closed"]: raise ValueError("该餐未开放")
+        done=db().execute("SELECT * FROM meal_actual WHERE day=? AND slot=?",(day,slot)).fetchone()
+        movements=[]
+        if done:
+            movements=[dict(r) for r in db().execute("SELECT m.*,i.name,i.unit FROM stock_moves m JOIN stock_items i ON i.id=m.item WHERE m.event=? ORDER BY m.id",(done["event"],))]
+        totals={}
+        for r in db().execute("SELECT items FROM orders WHERE day=? AND slot=? AND state='booked'",(day,slot)):
+            for k,v in json.loads(r["items"]).items(): totals[k]=totals.get(k,0)+v["q"]
+        return page("use",day=day,slot=slot,menu=menu,items=inventory.stock(db()),done=done,movements=movements,totals=totals)
+
+    @app.post("/kitchen/use")
+    def use_save():
+        require("chef","manager")
+        day=core.valid_day(request.form["day"]);slot=request.form["slot"]
+        free={k:core.half_units(request.form.get("free_"+k,"0") or "0") for k in core.CATS if request.form.get("free_"+k,"0") not in ("","0")}
+        with write() as c:
+            inventory.finish_meal(c,request.form["op_token"],day,slot,rows_form(),free,request.form.get("reason",""),g.user["id"])
+        flash("本餐已完成，库存和食材费用已同步")
+        return redirect(url_for("kitchen",day=day))
+
+    @app.post("/stock/discard")
+    def stock_discard():
+        require("manager")
+        with write() as c:
+            inventory.discard(c,request.form["op_token"],core.today(),int(request.form["item"]),request.form["qty"],request.form["reason"],g.user["id"])
+        flash("库存已纠正，差额由公司承担")
+        return redirect(url_for("stock_page"))
+
+    @app.get("/manage/daily")
+    def daily_page():
+        require("manager")
+        day=date_arg()
+        return page("daily",day=day,daily=inventory.daily(db(),day))
+
+    @app.post("/manage/reverse")
+    def reverse():
+        require("manager")
+        with write() as c:
+            inventory.reverse_latest(c,request.form["op_token"],int(request.form["event"]),request.form["reason"],g.user["id"])
+        flash("已追加撤销流水")
+        return redirect(url_for("daily_page"))
+
+    @app.get("/manage/policy")
+    def policy_page():
+        require("manager")
+        month=core.valid_month(request.args.get("month",core.today()[:7]))
+        rule=inventory.policy(db(),month)
+        locked=bool(db().execute("SELECT 1 FROM menus WHERE substr(day,1,7)=? AND published=1 UNION SELECT 1 FROM orders WHERE substr(day,1,7)=? LIMIT 1",(month,month)).fetchone())
+        return page("policy",month=month,rule=rule,caps=rule["caps"] if rule else inventory.SUGGESTED,locked=locked)
+
+    @app.post("/manage/policy")
+    def policy_save():
+        require("manager")
+        month=core.valid_month(request.form["month"])
+        if request.form.get("confirm")!="1": raise ValueError("请确认公布收费上限及公司承担差额")
+        with write() as c:
+            inventory.set_policy(c,month,core.cents(request.form["public_cap"]),{k:core.cents(request.form["cap_"+k]) for k in core.CATS},g.user["id"])
+        flash("收费规则已公布")
+        return redirect(url_for("policy_page",month=month))
+
     @app.get("/receipt/<int:rid>")
     def receipt(rid):
+        require("chef","manager")
         r=db().execute("SELECT attachment FROM receipts WHERE id=? AND void=0",(rid,)).fetchone()
         if not r or not r["attachment"]: abort(404)
         return send_from_directory(uploads,r["attachment"])
@@ -485,7 +533,7 @@ def create_app(config=None):
         if not closed:
             own=next((p for p in core.preview(db(),month)["rows"] if p["person"]==g.user["id"]),None)
         history=db().execute("SELECT month,total,paid FROM bills WHERE person=? ORDER BY month DESC",(g.user["id"],)).fetchall()
-        public=db().execute("SELECT id,day,description,amount,attachment FROM receipts WHERE day>=? AND day<? AND void=0 ORDER BY day DESC",(a,b)).fetchall()
+        public=db().execute("SELECT id,day,description,amount,NULL attachment FROM receipts WHERE day>=? AND day<? AND void=0 ORDER BY day DESC",(a,b)).fetchall()
         result,_=core.month_result(db(),month)
         trace=next((p for p in result["rows"] if p["person"]==g.user["id"]),None)
         return page("ledger",month=month,closed=bool(closed),own=own,history=history,public=public,trace=trace,summary=result.get("costs"),future_orders=result.get("future_orders",0))
@@ -566,7 +614,7 @@ def create_app(config=None):
         return page("manage",month=month,closed=closed,result=result,bills=bills,
                     received=sum(r["total"] for r in bills.values() if r["paid"]),
                     any_paid=any(r["paid"] for r in bills.values()),
-                    config={**{k:core.setting(db(),k) for k in core.DEFAULTS},"salary_cents": (db().execute("SELECT value FROM settings WHERE key=?",("salary:"+month,)).fetchone() or [core.setting(db(),"salary_cents")])[0]})
+                    daily=inventory.daily(db(),core.today()),config={**{k:core.setting(db(),k) for k in core.DEFAULTS},"salary_cents": (db().execute("SELECT value FROM settings WHERE key=?",("salary:"+month,)).fetchone() or [core.setting(db(),"salary_cents")])[0]})
 
     @app.post("/manage/close")
     def close_month():
@@ -605,8 +653,8 @@ def create_app(config=None):
                 v=request.form[k]
                 if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d",v): raise ValueError("时间格式错误")
                 c.execute("UPDATE settings SET value=? WHERE key=?",(v,k))
-            for k in ("rice_cents","bun_cents","bread_cents"):
-                c.execute("UPDATE settings SET value=? WHERE key=?",(str(core.cents(request.form[k])),k))
+            if request.form.get("salary_base"):
+                c.execute("UPDATE settings SET value=? WHERE key='salary_cents'",(str(core.cents(request.form["salary_base"])),))
             core.record(c,g.user["id"],"settings.update",month)
         flash("设置已保存")
         return redirect(url_for("manage",month=month))
