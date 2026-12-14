@@ -157,7 +157,7 @@ def create_app(config=None):
     @app.get("/health")
     def health():
         db().execute("SELECT 1")
-        return {"ok":True,"version":"2.3.0-dev"}
+        return {"ok":True,"version":"2.4.0-dev"}
 
     @app.get("/demo/<role>")
     def demo_login(role):
@@ -209,7 +209,7 @@ def create_app(config=None):
         person=g.user["id"]
         result=core.preview(db(),core.today()[:7])
         own=next((p for p in result["rows"] if p["person"]==person),None)
-        return page("employee",day=day,meals=order_view(day,person),own=own,rule=inventory.policy(db(),day[:7]),
+        return page("employee",day=day,meals=order_view(day,person),own=own,
                     tomorrow=(date.fromisoformat(core.today())+timedelta(days=1)).isoformat())
 
     @app.post("/order")
@@ -482,9 +482,10 @@ def create_app(config=None):
     @app.post("/stock/discard")
     def stock_discard():
         require("manager")
+        if request.form.get("verified")!="1": raise ValueError("请核实为正常损耗；不明库存差异不得销账")
         with write() as c:
             inventory.discard(c,request.form["op_token"],core.today(),int(request.form["item"]),request.form["qty"],request.form["reason"],g.user["id"])
-        flash("库存已纠正，差额由公司承担")
+        flash("已登记经核实的正常损耗，月底计入公共费用")
         return redirect(url_for("stock_page"))
 
     @app.get("/manage/daily")
@@ -500,24 +501,6 @@ def create_app(config=None):
             inventory.reverse_latest(c,request.form["op_token"],int(request.form["event"]),request.form["reason"],g.user["id"])
         flash("已追加撤销流水")
         return redirect(url_for("daily_page"))
-
-    @app.get("/manage/policy")
-    def policy_page():
-        require("manager")
-        month=core.valid_month(request.args.get("month",core.today()[:7]))
-        rule=inventory.policy(db(),month)
-        locked=bool(db().execute("SELECT 1 FROM menus WHERE substr(day,1,7)=? AND published=1 UNION SELECT 1 FROM orders WHERE substr(day,1,7)=? LIMIT 1",(month,month)).fetchone())
-        return page("policy",month=month,rule=rule,caps=rule["caps"] if rule else inventory.SUGGESTED,locked=locked)
-
-    @app.post("/manage/policy")
-    def policy_save():
-        require("manager")
-        month=core.valid_month(request.form["month"])
-        if request.form.get("confirm")!="1": raise ValueError("请确认公布收费上限及公司承担差额")
-        with write() as c:
-            inventory.set_policy(c,month,core.cents(request.form["public_cap"]),{k:core.cents(request.form["cap_"+k]) for k in core.CATS},g.user["id"])
-        flash("收费规则已公布")
-        return redirect(url_for("policy_page",month=month))
 
     @app.get("/receipt/<int:rid>")
     def receipt(rid):
