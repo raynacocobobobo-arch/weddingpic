@@ -196,7 +196,7 @@ def finish_meal(db,token,day,slot,lines,free,reason,actor,historical=False):
     for r in db.execute("SELECT items FROM orders WHERE day=? AND slot=? AND state='booked'",(day,slot)):
         for k,v in json.loads(r["items"]).items():
             booked.add(k); booked_qty[k]=booked_qty.get(k,0)+v["q"]
-    if any(k not in menu["items"] or type(v)!=int or v<0 or v>60 for k,v in free.items()): raise ValueError("厨师免费餐数量错误")
+    if any(k not in menu["items"] or type(v)!=int or v<0 or v>60 or (k in ("bun","bread","dumpling","bao") and v%2) for k,v in free.items()): raise ValueError("厨师免费餐数量错误")
     needed=booked|{k for k,v in free.items() if v}
     used={x["category"] for x in lines}
     if used-set(menu["items"]): raise ValueError("食材必须归入本餐菜单中的类别")
@@ -353,7 +353,9 @@ def preview(db,month):
             p["meals"]+=1
             for k,line in json.loads(o["items"]).items():
                 p["units"]+=line["q"]
-                d=dict(day=day,slot=slot,category=k,name=line["name"],q=line["q"],amount=0)
+                menu=core.get_menu(db,day,slot)
+                actual_name=menu["items"].get(k,line["name"]) if menu else line["name"]
+                d=dict(day=day,slot=slot,category=k,name=actual_name,original_name=line["name"],q=line["q"],amount=0)
                 p["details"].append(d)
                 pools.setdefault(k,[]).append((p,d))
         amounts={r["category"]:r["amount"] for r in db.execute("SELECT category,-SUM(dv) amount FROM stock_moves WHERE event=? GROUP BY category",(meal["event"],))}
@@ -371,7 +373,7 @@ def preview(db,month):
                 d.update(amount=charge,pool_amount=amount,pool_q=total_q,basis="meal_category")
                 p["food"]+=charge; employee_food+=charge
     salary=db.execute("SELECT value FROM settings WHERE key=?",("salary:"+month,)).fetchone()
-    base=int(core.setting(db,"salary_cents")); salary_amount=int(salary[0]) if salary else base
+    base=core.salary_base(db,month); salary_amount=int(salary[0]) if salary else base
     reason=db.execute("SELECT value FROM settings WHERE key=?",("salary_reason:"+month,)).fetchone()
     ack=db.execute("SELECT * FROM salary_ack WHERE month=?",(month,)).fetchone()
     state=ack["state"] if salary and ack and ack["amount"]==salary_amount else "waiting"
