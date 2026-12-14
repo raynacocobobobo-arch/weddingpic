@@ -476,7 +476,8 @@ def create_app(config=None):
                 purchases.append(dict(name=r["name"],unit=r["unit"],qty=buyq,amount=core.cents(buyamount)))
             rows.append({"item":item,"qty":q,"category":categories[i] if categories else ""})
         if purchases:
-            inventory.purchase(c,request.form["op_token"]+":purchase",core.today(),purchases,sum(x["amount"] for x in purchases),None,g.user["id"])
+            ev=inventory.purchase(c,request.form["op_token"]+":purchase",core.today(),purchases,sum(x["amount"] for x in purchases),None,g.user["id"])
+            handoff.register(c,folder,ev,None)
         return rows
 
     @app.get("/purchases")
@@ -700,7 +701,7 @@ def create_app(config=None):
             handoff.acknowledge(c,g.user,bid,request.form.get("saved")=="1")
             handoff.mark_cleanup(c)
         with write() as c: handoff.finish_cleanup(c,folder)
-        flash("已确认移交，已归档凭证完成清理")
+        flash("已确认移交，未清理成功的凭证将自动重试")
         return redirect(url_for("receipt_handoff_page"))
 
     @app.get("/ledger")
