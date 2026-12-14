@@ -181,14 +181,24 @@ def finish_meal(db,token,day,slot,lines,free,reason,actor):
     if not menu or not menu["published"] or menu["closed"]: raise ValueError("该餐未开放")
     if not policy(db,day[:7]): raise ValueError("财务尚未公布该月收费规则")
     if len(lines)>30: raise ValueError("单餐明细过多")
-    booked=set()
+    booked=set(); booked_qty={}
     for r in db.execute("SELECT items FROM orders WHERE day=? AND slot=? AND state='booked'",(day,slot)):
-        booked.update(json.loads(r["items"]))
+        for k,v in json.loads(r["items"]).items():
+            booked.add(k); booked_qty[k]=booked_qty.get(k,0)+v["q"]
     if any(k not in menu["items"] or type(v)!=int or v<0 or v>60 for k,v in free.items()): raise ValueError("厨师免费餐数量错误")
     needed=booked|{k for k,v in free.items() if v}
     used={x["category"] for x in lines}
     if used-set(menu["items"]): raise ValueError("食材必须归入本餐菜单中的类别")
     if needed-used and not reason.strip(): raise ValueError("已订类别缺少食材使用记录；确实零成本时请说明原因")
+    finished={}
+    for x in lines:
+        r=get_item(db,x["item"])
+        if r["kind"]=="finished":
+            k=x["category"]
+            if r["unit"]!=core.CATS[k][1]: raise ValueError("成品计量单位须与订餐类别一致")
+            finished[k]=finished.get(k,0)+qty(x["qty"],r["unit"])
+    for k,q in finished.items():
+        if q!=(booked_qty.get(k,0)+free.get(k,0))*500: raise ValueError(core.CATS[k][0]+"成品使用量须等于已订及免费餐数量，剩余留库存或单独销账")
     ev=event(db,token,day,"meal",actor,slot,note=reason.strip())
     for x in lines:
         r=get_item(db,x["item"])
@@ -222,7 +232,8 @@ def daily(db,day):
     core.valid_day(day)
     a=db.execute("SELECT COALESCE(SUM(m.dv),0) FROM stock_moves m JOIN stock_events e ON e.id=m.event WHERE e.day<?",(day,)).fetchone()[0]
     events=[dict(r) for r in db.execute("""SELECT e.*,COALESCE((SELECT SUM(dv) FROM stock_moves WHERE event=e.id),0) delta,
-      COALESCE((SELECT amount FROM receipts WHERE id=e.receipt AND void=0),0) paid
+      COALESCE((SELECT amount FROM receipts WHERE id=e.receipt AND void=0),0) paid,
+      (SELECT attachment FROM receipts WHERE id=e.receipt AND void=0) attachment
       FROM stock_events e WHERE day=? ORDER BY id DESC""",(day,))]
     active=[e for e in events if not e["reversed"] and e["kind"]!="reverse"]
     moves=[dict(r) for r in db.execute("""SELECT m.*,i.name,i.unit,e.kind,e.slot,e.created,e.reversed
