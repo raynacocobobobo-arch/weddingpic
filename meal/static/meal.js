@@ -133,3 +133,25 @@ document.querySelectorAll("form[data-historical]").forEach(form=>form.querySelec
 
 // V2.7: save only the changed menu item; custom names need explicit save.
 document.querySelectorAll("[data-quick-form]").forEach(form=>{const select=form.querySelector("[data-quick-choice]"), custom=form.querySelector("[data-quick-custom]"), input=custom.querySelector("input");select.addEventListener("change",()=>{const isCustom=select.value==="__custom__"||select.value.endsWith("|__custom__");custom.hidden=!isCustom;input.disabled=!isCustom;input.required=isCustom;if(isCustom){input.focus();return;}if(!select.value&&form.querySelector('[name=category]').value==="staple"&&!form.querySelector('[name=previous]').value)return;form.requestSubmit();});});
+
+/* Receipt images are transient OCR inputs, not form attachments. */
+document.querySelectorAll("[data-receipt-scan]").forEach(input=>{
+ const form=input.closest("form"), panel=input.closest("details"), status=panel.querySelector("[data-scan-status]"), output=panel.querySelector("[data-scan-text]"), apply=panel.querySelector("[data-scan-total]");
+ let total=null;
+ input.addEventListener("change",async()=>{
+  const file=input.files[0];if(!file)return;
+  input.disabled=true;output.hidden=true;output.value="";apply.hidden=true;total=null;
+  status.textContent="正在识别…";
+  try{
+   if(file.size>8*1024*1024)throw Error("图片超过8MB，请重新拍摄");
+   const res=await fetch(input.dataset.url,{method:"POST",headers:{"Content-Type":file.type||"application/octet-stream","X-CSRF-Token":form.querySelector('[name=csrf]').value},body:file,cache:"no-store"});
+   const data=await res.json();
+   if(!res.ok)throw Error(data.error||"识别失败");
+   output.value=data.text||"";output.hidden=!output.value;
+   total=data.total;apply.hidden=!total;
+   status.textContent=output.value?"请核对识别内容，填写采购明细。原图不保存。":"未识别到文字，请手动填写。";
+  }catch(err){status.textContent=err.message||"识别失败，请手动填写";}
+  finally{input.value="";input.disabled=false;}
+ });
+ apply.addEventListener("click",()=>{if(total===null)return;const field=form.querySelector('[name=total]');if(!field)return;field.value=total;const detail=field.closest("details");if(detail)detail.open=true;status.textContent="金额已带入，请核对后保存。";});
+});
