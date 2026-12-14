@@ -242,12 +242,34 @@ class WebTests(unittest.TestCase):
             for p in ("/","/menus","/ledger","/feedback"): self.assertEqual(self.client.get(p).status_code,200,p)
             for p in ("/stock","/manage","/purchases","/manage/daily","/api/costs"): self.assertEqual(self.client.get(p).status_code,403,p)
             self.role("chef")
-            for p in ("/kitchen","/kitchen/menus","/purchases","/stock","/stock/batch","/costs","/feedback/inbox"): self.assertEqual(self.client.get(p).status_code,200,p)
+            for p in ("/kitchen","/kitchen/menus","/purchases","/stock","/stock/batch","/feedback/inbox"): self.assertEqual(self.client.get(p).status_code,200,p)
             self.assertTrue(self.client.get("/").location.endswith("/kitchen"))
             self.assertEqual(self.post("/costs/salary",{"month":"2030-01","amount":"4000"}).status_code,403)
             self.role("finance")
             for p in ("/","/manage","/manage/daily","/stock","/costs","/manage/audit"): self.assertEqual(self.client.get(p).status_code,200,p)
             self.assertIn("管理后台",self.client.get("/").get_data(as_text=True))
+
+    def test_quick_menu_and_salary_boundary(self):
+        with patch("core.now",return_value=clock()):
+            self.role("chef")
+            base={"week":"2030-01-07","day":"2030-01-07","slot":"lunch","action":"item"}
+            self.assertEqual(self.post("/kitchen/menus",dict(base,category="meat",choice="__custom__",custom="测试炖肉")).status_code,200)
+            self.assertEqual(self.post("/kitchen/menus",dict(base,category="veg",choice="清炒白菜")).status_code,200)
+            self.assertEqual(self.post("/kitchen/menus",dict(base,category="staple",choice="rice|米饭")).status_code,200)
+            with core.connect(Path(self.tmp.name)/"meal.db") as c:
+                m=core.get_menu(c,"2030-01-07","lunch")
+                self.assertEqual(m["items"],{"meat":"测试炖肉","veg":"清炒白菜","rice":"米饭"})
+                self.assertEqual(m["published"],1)
+                self.assertTrue(c.execute("SELECT 1 FROM dishes WHERE name='测试炖肉'").fetchone())
+            self.assertEqual(self.client.get("/costs").status_code,403)
+            self.role("employee")
+            self.assertIn("测试炖肉",self.client.get("/eat").get_data(as_text=True))
+            self.assertEqual(self.post("/order",{"day":"2030-01-07","slot":"lunch","q_meat":"1"}).status_code,200)
+            self.role("chef")
+            self.assertEqual(self.post("/kitchen/menus",dict(base,category="meat",choice="")).status_code,400)
+            self.assertEqual(self.post("/kitchen/menus",dict(base,category="veg",choice="")).status_code,200)
+            with core.connect(Path(self.tmp.name)/"meal.db") as c:
+                self.assertEqual(core.get_menu(c,"2030-01-07","lunch")["items"],{"meat":"测试炖肉","rice":"米饭"})
 
     def test_full_web_flow(self):
         with patch("core.now",return_value=clock()):
@@ -255,7 +277,7 @@ class WebTests(unittest.TestCase):
             self.assertEqual(self.post("/manage/policy",{"public_cap":"9","confirm":"1"}).status_code,404)
             self.assertEqual(self.post("/costs/salary",{"month":"2030-01","amount":"4000"}).status_code,200)
             self.role("chef")
-            self.assertEqual(self.post("/costs/salary/ack",{"month":"2030-01","expected":"400000","state":"accepted"}).status_code,200)
+            self.assertEqual(self.post("/costs/salary/ack",{"month":"2030-01","expected":"400000","state":"accepted"}).status_code,404)
             form={"week":"2030-01-07","day":"2030-01-07","slot":"lunch","action":"save","picker":"1","pick_meat":"__custom__","custom_meat":"酱香鸡腿","staple_1":"rice|米饭","save_common":"1"}
             self.assertEqual(self.post("/kitchen/menus",form).status_code,200)
             self.assertEqual(self.post("/kitchen/menus",dict(form,action="publish")).status_code,200)
@@ -293,6 +315,7 @@ class WebTests(unittest.TestCase):
             self.assertEqual(self.client.get("/manage/expenses").status_code,403)
             self.assertEqual(self.client.get("/api/costs").status_code,403)
             self.assertEqual(self.post("/purchases",{"action":"expense","op_token":"bad","total":"10"}).status_code,403)
+            self.assertEqual(self.client.get("/costs").status_code,403)
             salary=self.client.get("/costs").get_data(as_text=True)
             self.assertNotIn("待核对事项",salary)
             self.assertNotIn("当月费用核算",salary)
