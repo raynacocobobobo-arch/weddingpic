@@ -197,10 +197,8 @@ def publish_week(db,start,actor):
     live=setting(db,"go_live")
     ready=[r for r in rs if (not live or r["day"]>=live) and now()<cutoff(db,r["day"],r["slot"])]
     if not ready: raise ValueError("本周尚无可发布菜单")
-    import inventory
     for r in ready:
         check_open(db,r["day"])
-        if not inventory.policy(db,r["day"][:7]): raise ValueError("财务需先公布 "+r["day"][:7]+" 收费上限")
         db.execute("UPDATE menus SET published=1 WHERE day=? AND slot=?",(r["day"],r["slot"]))
     record(db,actor,"menu.publish",start)
 
@@ -208,8 +206,6 @@ def order(db,person,day,slot,amounts,takeaway,actor):
     check_open(db,day)
     if day<today(): raise ValueError("不能补订过去日期")
     if db.execute("SELECT 1 FROM meal_actual WHERE day=? AND slot=?",(day,slot)).fetchone(): raise ValueError("该餐已完成核算")
-    import inventory
-    if not inventory.policy(db,day[:7]): raise ValueError("本月收费规则尚未公布")
     menu=get_menu(db,day,slot)
     if not menu or not menu["published"] or menu["closed"]: raise ValueError("该餐次未开放")
     if set(amounts)-set(menu["items"]): raise ValueError("菜品已更新，请刷新")
@@ -218,7 +214,7 @@ def order(db,person,day,slot,amounts,takeaway,actor):
         if not isinstance(q,int) or not 0<=q<=60: raise ValueError("餐量错误")
         if k in ("bun","bread","dumpling","bao") and q%2: raise ValueError("该主食按整数个/角订购")
         if q:
-            price=None  # All dishes, including staples, use actual cost capped by published policy.
+            price=None  # All dishes, including staples, use actual cost without caps.
             items[k]={"q":q,"name":menu["items"][k],"price":price}
     if not items: raise ValueError("请选择至少一种餐量")
     old=db.execute("SELECT * FROM orders WHERE person=? AND day=? AND slot=?",(person,day,slot)).fetchone()
@@ -298,6 +294,7 @@ def reopen_month(db,month,actor,reason):
     valid_month(month)
     r=db.execute("SELECT * FROM closings WHERE month=?",(month,)).fetchone()
     if not r: raise ValueError("该月尚未结算")
+    if json.loads(r["payload"]).get("billing_version")!="2.4": raise ValueError("旧算法已结账快照保持不变，不允许用新版重新计算")
     if db.execute("SELECT 1 FROM closings WHERE month>?",(month,)).fetchone(): raise ValueError("已有后续月份结算，不允许撤销本月")
     if db.execute("SELECT 1 FROM bills WHERE month=? AND paid=1",(month,)).fetchone():
         raise ValueError("已存在收款，不能直接撤销月结")
