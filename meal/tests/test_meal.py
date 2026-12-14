@@ -199,6 +199,29 @@ class WebTests(unittest.TestCase):
             self.role("employee")
             self.assertIn("自定义鸡肉",self.client.get("/ledger").get_data(as_text=True))
 
+    def test_picker_trace_and_future_booking(self):
+        with patch("core.now",return_value=clock()):
+            self.role("chef")
+            form={"week":"2030-01-07","day":"2030-01-08","slot":"lunch","action":"save","picker":"1","pick_meat":"__custom__","custom_meat":"酱香鸡腿","pick_veg":"","staple_1":"rice|米饭","staple_2":"bun|__custom__","staple_custom_2":"奶香馒头","save_common":"1"}
+            self.assertEqual(self.post("/kitchen/menus",form).status_code,200)
+            self.assertIn("酱香鸡腿",self.client.get("/kitchen/menus?day=2030-01-08").get_data(as_text=True))
+            self.assertEqual(self.post("/kitchen/menus",{"week":"2030-01-07","day":"2030-01-08","slot":"lunch","action":"publish"}).status_code,200)
+            self.role("employee")
+            self.assertEqual(self.post("/order",{"day":"2030-01-08","slot":"lunch","q_meat":"1","q_rice":"1","q_bun":"1"}).status_code,200)
+            self.role("manager")
+            future=self.client.get("/manage?month=2030-01").get_data(as_text=True)
+            self.assertIn("1 笔未来订餐",future)
+            self.assertNotIn("缺少成本：2030-01-08",future)
+            self.assertEqual(self.post("/costs/salary",{"month":"2030-01","amount":"4000"}).status_code,200)
+        with patch("core.now",return_value=clock("2030-01-08","11:00")):
+            self.role("chef")
+            self.assertEqual(self.post("/purchases",{"action":"new","purchase_day":"2030-01-08","total":"10","description":"鸡腿","cost_day":"2030-01-08","slot":"lunch","category":"meat","cost_amount":"10"}).status_code,200)
+            self.role("employee")
+            ledger=self.client.get("/ledger?month=2030-01").get_data(as_text=True)
+            self.assertIn("总成本 ¥10.00",ledger)
+            self.assertIn("全员计费菜品份数",ledger)
+            self.assertIn("酱香鸡腿",ledger)
+
     def test_production_identity(self):
         app=create_app({"TESTING":True,"DEMO":False,"DATA_DIR":self.tmp.name,
                         "SECRET_KEY":"x"*32,"GATEWAY_KEY":"y"*32})
