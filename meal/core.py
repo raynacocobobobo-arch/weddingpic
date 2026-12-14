@@ -97,6 +97,8 @@ def initialize(db):
     if not db.execute("SELECT 1 FROM settings WHERE key='dishes_seeded'").fetchone():
         db.executemany("INSERT OR IGNORE INTO dishes VALUES (?,?)",[(k,n) for k,ns in SEED.items() for n in ns])
         db.execute("INSERT OR IGNORE INTO settings VALUES('dishes_seeded','1')")
+    import inventory
+    inventory.initialize(db)
     db.commit()
 
 def setting(db,key):
@@ -195,14 +197,19 @@ def publish_week(db,start,actor):
     live=setting(db,"go_live")
     ready=[r for r in rs if (not live or r["day"]>=live) and now()<cutoff(db,r["day"],r["slot"])]
     if not ready: raise ValueError("本周尚无可发布菜单")
+    import inventory
     for r in ready:
         check_open(db,r["day"])
+        if not inventory.policy(db,r["day"][:7]): raise ValueError("财务需先公布 "+r["day"][:7]+" 收费上限")
         db.execute("UPDATE menus SET published=1 WHERE day=? AND slot=?",(r["day"],r["slot"]))
     record(db,actor,"menu.publish",start)
 
 def order(db,person,day,slot,amounts,takeaway,actor):
     check_open(db,day)
     if day<today(): raise ValueError("不能补订过去日期")
+    if db.execute("SELECT 1 FROM meal_actual WHERE day=? AND slot=?",(day,slot)).fetchone(): raise ValueError("该餐已完成核算")
+    import inventory
+    if not inventory.policy(db,day[:7]): raise ValueError("本月收费规则尚未公布")
     menu=get_menu(db,day,slot)
     if not menu or not menu["published"] or menu["closed"]: raise ValueError("该餐次未开放")
     if set(amounts)-set(menu["items"]): raise ValueError("菜品已更新，请刷新")
@@ -211,8 +218,7 @@ def order(db,person,day,slot,amounts,takeaway,actor):
         if not isinstance(q,int) or not 0<=q<=60: raise ValueError("餐量错误")
         if k in ("bun","bread","dumpling","bao") and q%2: raise ValueError("该主食按整数个/角订购")
         if q:
-            price=CATS[k][2]
-            if price is not None: price=int(setting(db,k+"_cents"))
+            price=None  # All dishes, including staples, use actual cost capped by published policy.
             items[k]={"q":q,"name":menu["items"][k],"price":price}
     if not items: raise ValueError("请选择至少一种餐量")
     old=db.execute("SELECT * FROM orders WHERE person=? AND day=? AND slot=?",(person,day,slot)).fetchone()
@@ -230,6 +236,7 @@ def order(db,person,day,slot,amounts,takeaway,actor):
 
 def cancel(db,person,day,slot,actor,staff=False):
     check_open(db,day)
+    if db.execute("SELECT 1 FROM meal_actual WHERE day=? AND slot=?",(day,slot)).fetchone(): raise ValueError("该餐已完成核算，请财务处理更正")
     r=db.execute("SELECT * FROM orders WHERE person=? AND day=? AND slot=?",(person,day,slot)).fetchone()
     if not r or r["state"]=="cancelled": return
     if not staff and r["state"]=="booked" and now()>=cutoff(db,day,slot):
@@ -241,6 +248,7 @@ def approve(db,order_id,actor,accept):
     r=db.execute("SELECT * FROM orders WHERE id=?",(order_id,)).fetchone()
     if not r or r["state"]!="pending": raise ValueError("该补餐已处理")
     check_open(db,r["day"])
+    if db.execute("SELECT 1 FROM meal_actual WHERE day=? AND slot=?",(r["day"],r["slot"])).fetchone(): raise ValueError("该餐已完成核算")
     db.execute("UPDATE orders SET state=?,updated=? WHERE id=?",
                ("booked" if accept else "cancelled",stamp(),order_id))
     record(db,actor,"order.review",order_id)
@@ -258,98 +266,14 @@ def allocate(total,weights):
     return values,0
 
 def preview(db,month):
-    a,b=month_days(month)
-    end=min(b,(date.fromisoformat(today())+timedelta(days=1)).isoformat())
-    rows={}
-    pools={}
-    issues=[]
-    orders=db.execute("""SELECT o.*,p.name FROM orders o JOIN people p ON o.person=p.id
-      WHERE day>=? AND day<? AND state='booked' ORDER BY day,slot,person""",(a,end)).fetchall()
-    for o in orders:
-        p=rows.setdefault(o["person"],{"person":o["person"],"name":o["name"],"food":0,"common":0,"units":0,"meals":0,"details":[]})
-        p["meals"]+=1
-        for k,line in json.loads(o["items"]).items():
-            q=line["q"]
-            if CATS[k][3]: p["units"]+=q
-            detail={"day":o["day"],"slot":o["slot"],"category":k,"name":line["name"],"q":q,"amount":0}
-            p["details"].append(detail)
-            if line["price"] is not None:
-                n=(line["price"]*q+1)//2
-                detail["amount"]=n
-                detail["fixed_unit_price"]=line["price"]
-                p["food"]+=n
-            else:
-                pools.setdefault((o["day"],o["slot"],k),[]).append((p,detail))
-    cost_map={}
-    salary=db.execute("SELECT value FROM settings WHERE key=?",("salary:"+month,)).fetchone()
-    salary_base=int(setting(db,"salary_cents"))
-    salary_amount=int(salary[0] if salary else salary_base)
-    reason=db.execute("SELECT value FROM settings WHERE key=?",("salary_reason:"+month,)).fetchone()
-    ack=db.execute("SELECT state,note,amount FROM salary_ack WHERE month=?",(month,)).fetchone()
-    salary_state=ack["state"] if salary and ack and ack["amount"]==salary_amount else "waiting"
-    if salary_state=="disputed": issues.append("厨师对当月工资有异议，请财务核对")
-    common=salary_amount
-    common_parts={"condiment":0,"gas":0,"equipment":0,"other":0}
-    if salary is None:
-        issues.append("请管理人员确认本月厨师工资（可为0）")
-    # Salary is explicit monthly setting; other common costs are actual booked costs.
-    if common<0: raise ValueError("工资参数错误")
-    for c in db.execute("SELECT * FROM costs WHERE day>=? AND day<? AND void=0",(a,end)):
-        if c["category"] in ("common","condiment","gas","equipment"):
-            common+=c["amount"]
-            common_parts[c["category"] if c["category"]!="common" else "other"]+=c["amount"]
-        elif c["category"]=="record":
-            pass  # staple receipts for transparency, already charged at fixed unit rates
-        else:
-            key=(c["day"],c["slot"],c["category"])
-            cost_map[key]=cost_map.get(key,0)+c["amount"]
-    for key in sorted(set(pools)|set(cost_map)):
-        entries=pools.get(key,[])
-        amount=cost_map.get(key,0)
-        if entries and key not in cost_map and now()>=cutoff(db,key[0],key[1]):
-            issues.append("缺少成本："+key[0]+" "+SLOTS[key[1]]+" "+CATS[key[2]][0])
-        values,unallocated=allocate(amount,{p["person"]:d["q"] for p,d in entries})
-        if unallocated: issues.append("有成本但无人分摊："+key[0]+" "+SLOTS[key[1]]+" "+CATS[key[2]][0])
-        for p,d in entries:
-            d["amount"]=values.get(p["person"],0)
-            d["pending_cost"]=key not in cost_map
-            d["pool_amount"]=amount
-            d["pool_q"]=sum(other["q"] for _,other in entries)
-            d["basis"]="meal_category"
-            p["food"]+=d["amount"]
-    values,left=allocate(common,{k:p["units"] for k,p in rows.items()})
-    if left: issues.append("公共成本无人分摊："+money(left)+" 元")
-    total_units=sum(p["units"] for p in rows.values())
-    for k,p in rows.items():
-        p["common_pool"]=common
-        p["common_total_q"]=total_units
-        p["common"]=values.get(k,0)
-        p["total"]=p["food"]+p["common"]
-    pending=db.execute("SELECT COUNT(*) FROM orders WHERE day>=? AND day<? AND state='pending'",(a,end)).fetchone()[0]
-    if pending: issues.append("仍有补餐待处理："+str(pending))
-    future=db.execute("SELECT COUNT(*) FROM orders WHERE day>=? AND day>=? AND day<? AND state='booked'",(a,end,b)).fetchone()[0]
-    purchases=db.execute("SELECT COALESCE(SUM(amount),0) FROM receipts WHERE day>=? AND day<? AND void=0",(a,end)).fetchone()[0]
-    assigned=db.execute("SELECT COALESCE(SUM(amount),0) FROM costs WHERE day>=? AND day<? AND void=0",(a,end)).fetchone()[0]
-    carry=db.execute("""SELECT COALESCE(SUM(r.amount-COALESCE((SELECT SUM(c.amount) FROM costs c WHERE c.receipt=r.id AND c.void=0 AND c.day<?),0)),0)
-      FROM receipts r WHERE r.day<? AND r.void=0""",(end,end)).fetchone()[0]
-    food=sum(p["food"] for p in rows.values())
-    actual_food=sum(cost_map.values())
-    staple_record=db.execute("SELECT COALESCE(SUM(amount),0) FROM costs WHERE day>=? AND day<? AND category='record' AND void=0",(a,end)).fetchone()[0]
-    units=sum(p["units"] for p in rows.values())
-    costs={"salary":salary_amount,"salary_base":salary_base,"salary_confirmed":salary is not None,"salary_state":salary_state,"salary_reason":reason[0] if reason else "","salary_note":ack["note"] if salary and ack else "","common_parts":common_parts,
-           "purchases":purchases,"assigned":assigned,"carry":carry,"actual_food":actual_food,
-           "staple_purchase":staple_record,"food_charge":food,"common":common,
-           "actual_cost":assigned+(salary_amount if salary else 0),"projected_cost":assigned+salary_amount,"cash_outlay":purchases+(salary_amount if salary else 0),
-           "charge":sum(p["total"] for p in rows.values()),"units":units,
-           "meals":sum(p["meals"] for p in rows.values())}
-    costs["difference"]=costs["charge"]-costs["projected_cost"]
-    return {"month":month,"rows":list(rows.values()),"common":common,"issues":issues,
-            "total":costs["charge"],"costs":costs,"future_orders":future}
+    import inventory
+    return inventory.preview(db,month)
 
 def close_month(db,month,actor):
     valid_month(month)
     if month>=today()[:7]: raise ValueError("只能结算已结束的月份")
     check_open(db,month+"-01" if not setting(db,"go_live").startswith(month) else setting(db,"go_live"))
+    if db.execute("SELECT 1 FROM stock_events WHERE day<? AND substr(day,1,7) NOT IN (SELECT month FROM closings) LIMIT 1",(month+"-01",)).fetchone() or db.execute("SELECT 1 FROM orders WHERE day<? AND state IN ('booked','pending') AND substr(day,1,7) NOT IN (SELECT month FROM closings) LIMIT 1",(month+"-01",)).fetchone(): raise ValueError("请先结算更早有业务的月份")
     result=preview(db,month)
     if result["issues"]: raise ValueError("请先核对："+"；".join(result["issues"]))
     db.execute("INSERT INTO closings VALUES(?,?,?,?)",(month,dump(result),actor,stamp()))
@@ -374,6 +298,7 @@ def reopen_month(db,month,actor,reason):
     valid_month(month)
     r=db.execute("SELECT * FROM closings WHERE month=?",(month,)).fetchone()
     if not r: raise ValueError("该月尚未结算")
+    if db.execute("SELECT 1 FROM closings WHERE month>?",(month,)).fetchone(): raise ValueError("已有后续月份结算，不允许撤销本月")
     if db.execute("SELECT 1 FROM bills WHERE month=? AND paid=1",(month,)).fetchone():
         raise ValueError("已存在收款，不能直接撤销月结")
     reason=reason.strip()
