@@ -683,7 +683,7 @@ def create_app(config=None):
         amount=core.cents(request.form["amount"])
         with write() as c:
             core.confirm_salary(c,month,amount,g.user["id"],request.form.get("reason",""))
-        flash("本月工资已核定")
+        flash("工资调整已保存")
         return redirect(url_for("cost_overview",month=month))
 
     @app.get("/manage/person")
@@ -755,7 +755,7 @@ def create_app(config=None):
                 v=request.form[k]
                 if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d",v): raise ValueError("时间格式错误")
                 c.execute("UPDATE settings SET value=? WHERE key=?",(v,k))
-            if request.form.get("salary_base"):
+            if request.form.get("salary_base") and core.cents(request.form["salary_base"])!=core.salary_base(c,month):
                 if c.execute("SELECT 1 FROM settings WHERE key=?",("salary:"+month,)).fetchone(): raise ValueError("该月工资已核定，调整请使用工资页面")
                 c.execute("INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",("salary_base:"+month,str(core.cents(request.form["salary_base"]))))
             core.record(c,g.user["id"],"settings.update",month)
