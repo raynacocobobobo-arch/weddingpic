@@ -27,7 +27,7 @@ document.querySelectorAll("[data-tabs]").forEach(group => {
  const panels=Array.from(document.querySelectorAll("[data-tab-panel]")).filter(p=>p.dataset.tabPanel===group.dataset.tabs);
  const buttons=Array.from(group.querySelectorAll("[data-tab]"));
  function select(key){panels.forEach(p=>p.hidden=p.dataset.key!==key);buttons.forEach(b=>{b.classList.toggle("active",b.dataset.tab===key);b.setAttribute("aria-pressed",String(b.dataset.tab===key));});}
- buttons.forEach(b=>b.addEventListener("click",()=>select(b.dataset.tab)));if(buttons.length)select(buttons[0].dataset.tab);
+ buttons.forEach(b=>b.addEventListener("click",()=>select(b.dataset.tab)));if(buttons.length)select(buttons.some(b=>b.dataset.tab===group.dataset.active)?group.dataset.active:buttons[0].dataset.tab);
 });
 document.addEventListener("click",e=>{
  const add=e.target.closest("[data-add]");if(add){const key=add.dataset.add;const target=document.querySelector('[data-entries="'+key+'"]');const tpl=document.getElementById(key+"-template");if(target&&tpl&&target.children.length<30){target.appendChild(tpl.content.cloneNode(true));target.lastElementChild.querySelector("input,select")?.focus();}return;}
@@ -103,7 +103,30 @@ document.querySelectorAll("form").forEach(form=>{
    const g=seen.get(key)||{q:0,buy:0,stock:Number(opt?.dataset.quantity)||0,row,qfield:q};
    g.q+=Number(q.value);g.buy+=Number(bq.value)||0;seen.set(key,g);
   }
-  if(!invalid&&!recipe){for(const g of seen.values())if(g.q>g.stock+g.buy+0.0000001){invalid=g.qfield;msg="库存不足，请补录真实采购，或仅保存配方";break;}}
+  if(!invalid&&!recipe&&!form.dataset.historical){for(const g of seen.values())if(g.q>g.stock+g.buy+0.0000001){invalid=g.qfield;msg="库存不足，请补录真实采购，或仅保存配方";break;}}
   if(invalid){e.preventDefault();const detail=invalid.closest("details");if(detail)detail.open=true;invalid.setCustomValidity(msg);invalid.reportValidity();invalid.setCustomValidity("");}
  });
 });
+
+document.addEventListener("click",e=>{
+ const scale=e.target.closest("[data-scale-recipe]");if(scale){
+ const form=scale.closest("form"), out=form.querySelector("[data-recipe-output]"), ratio=Number(out.value)/Number(out.dataset.recipeOutput);
+ if(!(ratio>0&&Number.isFinite(ratio)))return;
+ form.querySelectorAll("[data-original-qty]").forEach(input=>{
+ const row=input.closest("[data-use-row]"), sel=row.querySelector("[data-raw-select]"), unit=sel.options[sel.selectedIndex]?.dataset.unit;
+ const n=Number(input.dataset.originalQty)*ratio;
+ input.value=["个","袋","瓶","桶","角"].includes(unit)?Math.max(1,Math.round(n)):Math.max(.001,Number(n.toFixed(3)));
+ });
+ refreshUsage();
+ }
+ const suggested=e.target.closest("[data-use-suggestions]");if(suggested){
+ const form=suggested.closest("form"), target=form.querySelector('[data-entries="use"]'), tpl=document.getElementById("use-template");
+ if(Array.from(target.querySelectorAll("[name=item],[name=qty]")).some(x=>x.value)&&!confirm("以参考用量替换当前明细？"))return;
+ target.replaceChildren();JSON.parse(suggested.dataset.useSuggestions).slice(0,30).forEach(x=>{
+ target.appendChild(tpl.content.cloneNode(true));const row=target.lastElementChild;
+ row.querySelector("[name=item]").value=String(x.item);row.querySelector("[name=qty]").value=x.qty;row.querySelector("[name=category]").value=x.category;
+ });refreshUsage();
+ }
+});
+document.addEventListener("submit",e=>{if(e.target.dataset.confirm&&!confirm(e.target.dataset.confirm))e.preventDefault();});
+document.querySelectorAll("form[data-historical]").forEach(form=>form.querySelectorAll("[data-inline-buy]").forEach(el=>el.style.display="none"));
