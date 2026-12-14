@@ -7,7 +7,7 @@ import os
 import re
 import secrets
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, closing
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -51,7 +51,7 @@ def create_app(config=None):
     folder.mkdir(parents=True,exist_ok=True)
     uploads=folder/"uploads"
     uploads.mkdir(exist_ok=True)
-    with core.connect(folder/"meal.db") as db:
+    with closing(core.connect(folder/"meal.db")) as db, db:
         core.initialize(db)
         live=os.environ.get("MEAL_GO_LIVE","")
         if live:
