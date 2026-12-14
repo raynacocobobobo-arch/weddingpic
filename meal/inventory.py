@@ -397,7 +397,6 @@ def preview(db,month):
     reason=db.execute("SELECT value FROM settings WHERE key=?",("salary_reason:"+month,)).fetchone()
     ack=db.execute("SELECT * FROM salary_ack WHERE month=?",(month,)).fetchone()
     state=ack["state"] if salary and ack and ack["amount"]==salary_amount else "waiting"
-    if not salary: issues.append("财务尚未核定工资")
     if state=="disputed": issues.append("厨师对工资有异议")
     op={k:0 for k in OPERATING}
     for r in db.execute("""SELECT e.category,SUM(e.amount) amount FROM operating_expenses e JOIN receipts r ON r.id=e.receipt
@@ -431,7 +430,7 @@ def preview(db,month):
     actual_cost=actual_food+loss+salary_amount+sum(op.values())
     charge=employee_food+public_charge
     if ended and charge!=actual_cost: issues.append("本月仍有未分摊成本 ¥"+core.money(actual_cost-charge)+"，不得月结")
-    costs=dict(salary=salary_amount,salary_base=base,salary_confirmed=salary is not None,salary_state=state,salary_reason=reason[0] if reason else "",salary_note=ack["note"] if ack else "",
+    costs=dict(salary=salary_amount,salary_base=base,salary_confirmed=salary is not None or ended,salary_state=state,salary_reason=reason[0] if reason else "",salary_note=ack["note"] if ack else "",
       common_parts=dict(condiment=op["condiment"],gas=op["gas"],equipment=op["equipment"],other=op["other"]),
       common=common,public_rate=rate,public_final=ended,public_charge=public_charge,public_unallocated=unallocated if ended else None,
       purchases=purchase_total,opening=opening,carry=closing,actual_food=actual_food,food_charge=employee_food,
