@@ -89,7 +89,9 @@ def initialize(db):
     db.execute("PRAGMA journal_mode=WAL")
     db.executescript(SCHEMA)
     db.executemany("INSERT OR IGNORE INTO settings VALUES (?,?)",DEFAULTS.items())
-    db.executemany("INSERT OR IGNORE INTO dishes VALUES (?,?)",[(k,n) for k,ns in SEED.items() for n in ns])
+    if not db.execute("SELECT 1 FROM settings WHERE key='dishes_seeded'").fetchone():
+        db.executemany("INSERT OR IGNORE INTO dishes VALUES (?,?)",[(k,n) for k,ns in SEED.items() for n in ns])
+        db.execute("INSERT OR IGNORE INTO settings VALUES('dishes_seeded','1')")
     db.commit()
 
 def setting(db,key):
