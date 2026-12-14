@@ -63,12 +63,12 @@
 <div class="meal-tabs" data-tabs="employee-meals">{% for m in meals %}<button type="button" data-tab="{{ m.slot }}" class="secondary">{{ slots[m.slot] }} · {{ "已订" if m.order and m.order.state=="booked" else ("待确认" if m.order else "未订") }}</button>{% endfor %}</div>{% for m in meals %}
 <section class="panel meal" data-tab-panel="employee-meals" data-key="{{ m.slot }}"><div class="between"><h2>{{ slots[m.slot] }}</h2>{% if m.order %}<span class="{{ 'good' if m.order.state=='booked' else 'warn' }}">{{ '已订餐' if m.order.state=='booked' else '补餐待确认' }}</span>{% elif m.menu and not m.menu.closed %}<span class="muted">{{ m.cutoff }} 截止</span>{% endif %}</div>
 {% if not m.menu or m.menu.closed %}<p class="muted">{{ '本餐停餐' if m.menu and m.menu.closed else '菜单尚未发布' }}</p>
-{% else %}{{ menu_text(m.menu) }}{% if m.changed %}<div class="notice">菜单已更新，请核对。如有需要，可在截止前修改或取消订餐。</div>{% endif %}
+{% else %}{% if day<today or (m.order and m.order.state=='booked' and m.late) %}{{ menu_text(m.menu) }}{% endif %}{% if m.changed %}<div class="notice">菜单已更新，请核对。如有需要，可在截止前修改或取消订餐。</div>{% endif %}
 {% if day>=today %}
 {% if m.order and m.order.state=='booked' and m.late %}
 <p class="good">已订餐 · {{ '打包' if m.order.takeaway else '堂食' }}</p><p class="muted">已截止，修改请联系厨师。</p>
 {% else %}<form method="post" action="{{ url_for('order') }}">{{ token() }}<input type="hidden" name="day" value="{{ day }}"><input type="hidden" name="slot" value="{{ m.slot }}">
-<div class="portions">{% for k,v in m.menu['items'].items() %}<label>{{ cats[k][0] }}<span><input aria-label="{{ cats[k][0] }}餐量" type="number" name="q_{{ k }}" value="{{ qty(m.amounts[k]) }}" min="0" max="30" step="{{ '1' if k in ('bun','bread','bao','dumpling') else '.5' }}" required> {{ cats[k][1] }}</span></label>{% endfor %}</div>
+<div class="portions">{% for k,v in m.menu['items'].items() %}<label><b class="dish-title">{{ v }}</b><span><input aria-label="{{ cats[k][0] }}餐量" type="number" name="q_{{ k }}" value="{{ qty(m.amounts[k]) }}" min="0" max="30" step="{{ '1' if k in ('bun','bread','bao','dumpling') else '.5' }}" required> {{ cats[k][1] }}</span></label>{% endfor %}</div>
 <label class="check"><input type="checkbox" name="takeaway" value="1" {% if m.order and m.order.takeaway %}checked{% endif %}> 打包</label>
 <div class="actions"><button name="action" value="save">{{ '修改餐量' if m.order and not m.late else ('申请补餐' if m.late else '订'+slots[m.slot]) }}</button>{% if m.order %}<button name="action" value="cancel" class="secondary" formnovalidate>取消订餐</button>{% endif %}</div></form>{% endif %}
 {% endif %}{% endif %}</section>
