@@ -36,3 +36,8 @@ document.addEventListener("click",e=>{
  const toggle=e.target.closest("[data-toggle]");if(toggle){e.preventDefault();const target=document.getElementById(toggle.dataset.toggle);if(target)target.open=!target.open;}
 });
 const search=document.getElementById("stock-search");if(search)search.addEventListener("input",()=>document.querySelectorAll("[data-name]").forEach(row=>row.hidden=!row.dataset.name.toLowerCase().includes(search.value.toLowerCase())));
+
+function purchaseSum(){const area=document.querySelector('[data-entries="purchase"]');if(!area)return 0;let cents=0;area.querySelectorAll('input[name=amount]').forEach(x=>{const n=Number(x.value);if(Number.isFinite(n)&&n>=0)cents+=Math.round(n*100)});const out=document.getElementById("purchase-sum");if(out)out.textContent="¥"+(cents/100).toFixed(2);return cents;}
+document.addEventListener("input",e=>{if(e.target.matches('input[name=amount]'))purchaseSum()});
+document.addEventListener("change",e=>{if(!e.target.matches("[data-purchase-item]"))return;const row=e.target.closest("[data-entry-row]");const custom=row.querySelector("[data-purchase-custom]");custom.hidden=e.target.value!=="__custom__";if(custom.hidden)custom.querySelector("input").value="";const unit=e.target.options[e.target.selectedIndex]?.dataset.unit;if(unit)row.querySelector("select[name=unit]").value=unit;});
+document.addEventListener("click",e=>{if(e.target.closest("[data-remove]"))purchaseSum();if(e.target.closest("#fill-total")){const input=e.target.closest("form").querySelector('input[name=total]');input.value=(purchaseSum()/100).toFixed(2);}});
