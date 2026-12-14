@@ -201,6 +201,20 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(p["total"],p["costs"]["actual_cost"])
             with self.assertRaises(ValueError): inventory.reopen_meal(self.db,"2030-01-07","lunch","locked","测试","m")
 
+    def test_base_salary_auto_at_close(self):
+        with patch("core.now",return_value=clock()):
+            self.db.execute("DELETE FROM settings WHERE key='salary:2030-01'")
+            item=self.purchase("auto-p","米","1",100)
+            self.menu(core.today(),"lunch",{"rice":"米饭"})
+            core.order(self.db,"a",core.today(),"lunch",{"rice":2},False,"a")
+            self.assertNotIn("财务尚未核定工资",core.preview(self.db,"2030-01")["issues"])
+        with patch("core.now",return_value=clock(hour="12:00")):
+            inventory.finish_meal(self.db,"auto-l",core.today(),"lunch",[dict(item=item,qty="1",category="rice")],{},"","m")
+        with patch("core.now",return_value=clock("2030-02-01")):
+            p=core.close_month(self.db,"2030-01","m")
+            self.assertEqual(p["total"],400100)
+            self.assertEqual(self.db.execute("SELECT value FROM settings WHERE key='salary:2030-01'").fetchone()[0],"400000")
+
     def test_missing_ingredient_not_bypassed_by_note(self):
         with patch("core.now",return_value=clock()):
             self.menu(core.today(),"lunch",{"meat":"红烧肉"})
@@ -239,15 +253,19 @@ class WebTests(unittest.TestCase):
     def test_pages_roles(self):
         with patch("core.now",return_value=clock()):
             self.role("employee")
-            for p in ("/","/menus","/ledger","/feedback"): self.assertEqual(self.client.get(p).status_code,200,p)
+            for p in ("/","/menus","/ledger"): self.assertEqual(self.client.get(p).status_code,200,p)
             for p in ("/stock","/manage","/purchases","/manage/daily","/api/costs"): self.assertEqual(self.client.get(p).status_code,403,p)
             self.role("chef")
-            for p in ("/kitchen","/kitchen/menus","/purchases","/stock","/stock/batch","/feedback/inbox"): self.assertEqual(self.client.get(p).status_code,200,p)
+            for p in ("/kitchen","/kitchen/menus","/purchases","/stock","/stock/batch"): self.assertEqual(self.client.get(p).status_code,200,p)
             self.assertTrue(self.client.get("/").location.endswith("/kitchen"))
             self.assertEqual(self.post("/costs/salary",{"month":"2030-01","amount":"4000"}).status_code,403)
             self.role("finance")
             for p in ("/","/manage","/manage/daily","/stock","/costs","/manage/audit"): self.assertEqual(self.client.get(p).status_code,200,p)
-            self.assertIn("管理后台",self.client.get("/").get_data(as_text=True))
+            self.assertNotIn("管理后台",self.client.get("/").get_data(as_text=True))
+            self.assertEqual(self.client.get("/ledger").status_code,302)
+            self.assertIn("/manage",self.client.get("/ledger").location)
+            self.assertEqual(self.client.get("/feedback").status_code,404)
+            self.assertNotIn("结算前需处理",self.client.get("/manage").get_data(as_text=True))
 
     def test_quick_menu_and_salary_boundary(self):
         with patch("core.now",return_value=clock()):
