@@ -20,7 +20,7 @@ class CoreTests(unittest.TestCase):
         self.db=core.connect(Path(self.tmp.name)/"test.db")
         core.initialize(self.db)
         self.db.executemany("INSERT INTO people VALUES(?,?)",[("a","A"),("b","B"),("m","M")])
-        self.db.execute("UPDATE settings SET value='100' WHERE key='salary_cents'")
+        self.db.execute("INSERT INTO settings VALUES('salary:2030-01','100')")
         self.addCleanup(self.tmp.cleanup)
         self.addCleanup(self.db.close)
 
@@ -64,6 +64,23 @@ class CoreTests(unittest.TestCase):
             core.mark_paid(self.db,"2030-01","a","m",True)
             core.mark_paid(self.db,"2030-01","a","m",True)
             self.assertEqual(self.db.execute("SELECT COUNT(*) FROM audit WHERE action='bill.paid'").fetchone()[0],1)
+
+    def test_midweek_launch_and_reopen(self):
+        with patch("core.now",return_value=clock("2030-01-09")):
+            self.db.execute("UPDATE settings SET value='2030-01-09' WHERE key='go_live'")
+            core.save_menu(self.db,"2030-01-09","lunch",{"meat":"鸡腿"},False,True,"m")
+            core.publish_week(self.db,"2030-01-07","m")
+            core.order(self.db,"a","2030-01-09","lunch",{"meat":2},False,"a")
+            core.save_menu(self.db,"2030-01-09","lunch",{"meat":"牛肉"},False,False,"m")
+            self.db.execute("INSERT INTO costs(day,slot,category,amount) VALUES(?,?,?,?)",("2030-01-09","lunch","meat",100))
+        with patch("core.now",return_value=clock("2030-02-01")):
+            core.close_month(self.db,"2030-01","m")
+            core.reopen_month(self.db,"2030-01","m","更正采购")
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM closing_history").fetchone()[0],1)
+            core.close_month(self.db,"2030-01","m")
+            core.mark_paid(self.db,"2030-01","a","m",True)
+            with self.assertRaises(ValueError):
+                core.reopen_month(self.db,"2030-01","m","已收款")
 
     def test_late_pending(self):
         with patch("core.now",return_value=clock()):
@@ -132,7 +149,7 @@ class WebTests(unittest.TestCase):
             self.assertEqual(self.post("/order",{"day":"2030-01-07","slot":"lunch","q_meat":"1","q_rice":"1"}).status_code,200)
             self.role("chef")
             self.assertIn("演示员工",self.client.get("/kitchen").get_data(as_text=True))
-            self.assertEqual(self.post("/purchases",{"action":"new","purchase_day":"2030-01-07","total":"10","description":"鸡肉","cost_day":"2030-01-07","slot":"lunch","category":"meat","cost_amount":"10"}).status_code,200)
+            self.assertEqual(self.post("/purchases",{"action":"new","purchase_day":"2030-01-07","total":"12","description":"鸡肉","cost_day":"2030-01-07","slot":"lunch","category":"meat","cost_amount":"10","extra1_cost_day":"2030-01-07","extra1_slot":"lunch","extra1_category":"record","extra1_cost_amount":"2"}).status_code,200)
             self.role("employee")
             self.assertIn("自定义鸡肉",self.client.get("/ledger").get_data(as_text=True))
 
