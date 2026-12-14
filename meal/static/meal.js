@@ -41,3 +41,36 @@ function purchaseSum(){const area=document.querySelector('[data-entries="purchas
 document.addEventListener("input",e=>{if(e.target.matches('input[name=amount]'))purchaseSum()});
 document.addEventListener("change",e=>{if(!e.target.matches("[data-purchase-item]"))return;const row=e.target.closest("[data-entry-row]");const custom=row.querySelector("[data-purchase-custom]");custom.hidden=e.target.value!=="__custom__";if(custom.hidden)custom.querySelector("input").value="";const unit=e.target.options[e.target.selectedIndex]?.dataset.unit;if(unit)row.querySelector("select[name=unit]").value=unit;});
 document.addEventListener("click",e=>{if(e.target.closest("[data-remove]"))purchaseSum();if(e.target.closest("#fill-total")){const input=e.target.closest("form").querySelector('input[name=total]');input.value=(purchaseSum()/100).toFixed(2);}});
+
+/* V2.5: ingredient identity, quantity and live remaining stock are separate. */
+function refreshUsage(){
+ const groups=new Map();
+ const rows=Array.from(document.querySelectorAll("[data-use-row]")).filter(r=>r.isConnected);
+ const entries=rows.map(row=>{
+   const sel=row.querySelector("[data-raw-select]"), opt=sel.options[sel.selectedIndex];
+   const custom=sel.value==="__custom__", name=row.querySelector("[name=raw_name]"), u=row.querySelector("[name=raw_unit]");
+   const key=custom?"custom:"+name.value.trim():sel.value;
+   const unit=custom?u.value:(opt?.dataset.unit||"—");
+   const q=Number(row.querySelector("[name=qty]").value)||0, buy=Number(row.querySelector("[name=buy_qty]").value)||0;
+   const stock=Number(opt?.dataset.quantity)||0;
+   row.querySelector("[data-raw-custom]").hidden=!custom;
+   row.querySelector("[data-raw-unit]").textContent=unit;
+   if(key){const old=groups.get(key)||{stock,used:0,buy:0};old.used+=q;old.buy+=buy;groups.set(key,old);}
+   return {row,key,unit,stock,buy,q,custom,kind:opt?.dataset.kind};
+ });
+ const fmt=n=>Number(n.toFixed(3)).toString();
+ for(const e of entries){
+   const total=groups.get(e.key), balance=e.row.querySelector("[data-balance]"), panel=e.row.querySelector("[data-inline-buy]");
+   const selected=!!e.key, remaining=total?total.stock+total.buy-total.used:0;
+   balance.textContent=selected?"库存 "+fmt(e.stock)+e.unit+(total.buy?" + 补录 "+fmt(total.buy)+e.unit:"")+" · "+(remaining<0?"缺 "+fmt(-remaining):"剩余 "+fmt(remaining))+e.unit:"库存 — · 剩余 —";
+   balance.classList.toggle("warn",selected&&remaining<0);
+   const canBuy=selected&&(e.custom||e.kind==="raw");
+   panel.hidden=!canBuy;
+   if(!canBuy){panel.open=false;panel.querySelectorAll("input").forEach(x=>x.value="");}
+   e.row.querySelector("[data-all]").disabled=!selected||e.stock+e.buy<=0;
+ }
+}
+document.addEventListener("input",e=>{if(e.target.closest("[data-use-row]"))refreshUsage()});
+document.addEventListener("change",e=>{if(e.target.closest("[data-use-row]"))refreshUsage();if(e.target.matches("[data-expense-type]")){const gas=e.target.closest("form").querySelector("[data-gas-months]");gas.hidden=e.target.value!=="gas";}});
+document.addEventListener("click",e=>{if(e.target.closest("[data-add],[data-remove],[data-all]"))refreshUsage();});
+refreshUsage();
