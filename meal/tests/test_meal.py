@@ -266,6 +266,7 @@ class WebTests(unittest.TestCase):
         self.assertEqual(self.client.post("/receipt/recognize",data=img,content_type="image/jpeg").status_code,403)
         self.assertEqual(self.post("/purchases",{"attachment":(io.BytesIO(img),"receipt.jpg"),"op_token":"old","total":"60"}).status_code,400)
         self.assertEqual(list((Path(self.tmp.name)/"uploads").iterdir()),[])
+        self.assertFalse(list((Path(self.tmp.name)/"receipt_pending").glob("*")))
         self.role("employee")
         with self.client.session_transaction() as session:
             headers={"X-CSRF-Token":session["csrf"]}
