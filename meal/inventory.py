@@ -1,4 +1,4 @@
-"""V2.4 quantity ledger and full-cost billing. All money is integer cents.
+"""V2.5 quantity ledger and full-cost billing. All money is integer cents.
 Mutations must be called in a BEGIN IMMEDIATE transaction.
 """
 from decimal import Decimal, InvalidOperation
@@ -39,6 +39,8 @@ OPERATING={"condiment":"油盐调料","gas":"燃气","equipment":"设备维修",
 
 def initialize(db):
     db.executescript(SCHEMA)
+    # Name catalog only: quantities and values remain zero until a real purchase.
+    db.executemany("INSERT OR IGNORE INTO stock_items(name,unit,kind) VALUES(?,?,'raw')",[(n,"斤") for n in ("猪肉","牛肉","羊肉","鸡肉","鸡腿","面粉","大米","白菜","土豆","胡萝卜","洋葱","大葱","西红柿","黄瓜","青菜","韭菜","豆腐")] + [("鸡蛋","个")])
     # Empty V2.3 database only; never silently mix V2.2 monetary purchases with quantity stock.
     db.commit()
 
@@ -77,7 +79,7 @@ def ensure_item(db,name,unit,kind):
 
 def event(db,token,day,kind,actor,slot=None,note="",receipt=None):
     core.check_open(db,day)
-    if day!=core.today(): raise ValueError("库存操作按当天登记；历史更正请联系财务")
+    if (kind=="expense" and day>core.today()) or (kind!="expense" and day!=core.today()): raise ValueError("库存按当天登记，运营采购不得填写未来付款日期")
     if not token or len(token)>100: raise ValueError("提交标识无效，请刷新页面")
     old=db.execute("SELECT * FROM stock_events WHERE token=?",(token,)).fetchone()
     if old: raise ValueError("该记录已提交，请勿重复操作")
@@ -136,6 +138,32 @@ def expense(db,token,day,category,amount,months,description,attachment,actor):
         db.execute("INSERT INTO operating_expenses(receipt,month,category,amount) VALUES(?,?,?,?)",(rid,m,category,v))
         month=core.month_days(m)[1][:7]
     core.record(db,actor,"stock.expense",ev)
+    return ev
+
+def void_expense(db,ev,reason,actor):
+    r=db.execute("SELECT * FROM stock_events WHERE id=? AND kind='expense' AND reversed=0",(ev,)).fetchone()
+    if not r or not reason.strip() or len(reason)>200: raise ValueError("请填写有效的费用更正原因")
+    core.check_open(db,r["day"])
+    for x in db.execute("SELECT month FROM operating_expenses WHERE receipt=?",(r["receipt"],)):
+        m=x["month"]; live=core.setting(db,"go_live")
+        core.check_open(db,live if live.startswith(m) else m+"-01")
+    db.execute("UPDATE receipts SET void=1 WHERE id=?",(r["receipt"],))
+    db.execute("UPDATE stock_events SET reversed=1 WHERE id=?",(ev,))
+    core.record(db,actor,"expense.void",str(ev)+" "+reason.strip())
+
+def save_recipe(db,name,unit,output,ingredients,actor):
+    if unit not in ("个","碗","份","角") or not ingredients or len(ingredients)>30: raise ValueError("请填写成品名称、制作数量和原料")
+    item=ensure_item(db,name,unit,"finished")
+    out=qty(output,unit)
+    seen=set(); clean=[]
+    for x in ingredients:
+        r=get_item(db,x["item"])
+        if r["kind"]!="raw" or r["id"] in seen: raise ValueError("配方原料必须是不同的原材料")
+        seen.add(r["id"])
+        clean.append(dict(item=r["id"],qty=show_qty(qty(x["qty"],r["unit"]))))
+    db.execute("INSERT INTO recipes VALUES(?,?,?) ON CONFLICT(item) DO UPDATE SET ingredients=excluded.ingredients,output=excluded.output",(item,core.dump(clean),out))
+    core.record(db,actor,"recipe.save",item)
+    return item
 
 def make_batch(db,token,day,name,unit,output,ingredients,remember,actor):
     if unit not in ("个","碗","份","角"): raise ValueError("成品单位错误")
@@ -144,14 +172,16 @@ def make_batch(db,token,day,name,unit,output,ingredients,remember,actor):
     out=qty(output,unit)
     ev=event(db,token,day,"batch",actor,note=name)
     value=0
+    seen=set()
     for x in ingredients:
         r=get_item(db,x["item"])
-        if r["kind"]!="raw": raise ValueError("制作原料必须是原材料")
+        if r["kind"]!="raw" or r["id"] in seen: raise ValueError("制作原料须为不同的原材料，请合并重复用量")
+        seen.add(r["id"])
         value+=consume(db,ev,r["id"],qty(x["qty"],r["unit"]))
     bid=db.execute("INSERT INTO stock_batches(item,event,qty,value) VALUES(?,?,?,?)",(item,ev,out,value)).lastrowid
     move(db,ev,item,out,value,batch=bid)
     if remember:
-        db.execute("INSERT INTO recipes VALUES(?,?,?) ON CONFLICT(item) DO UPDATE SET ingredients=excluded.ingredients,output=excluded.output",(item,core.dump(ingredients),out))
+        save_recipe(db,name,unit,output,ingredients,actor)
     core.record(db,actor,"stock.batch",ev)
 
 def finish_meal(db,token,day,slot,lines,free,reason,actor):
@@ -197,8 +227,9 @@ def discard(db,token,day,item,amount,reason,actor):
 def reverse_latest(db,token,ev,reason,actor):
     # Same-day latest stock event only: replaying later weighted-average costs is deliberately forbidden.
     r=db.execute("SELECT * FROM stock_events WHERE id=? AND reversed=0 AND kind!='reverse'",(ev,)).fetchone()
+    if r and r["kind"]=="expense": raise ValueError("运营费用请在财务费用页面更正")
     if not r or r["day"]!=core.today() or not reason.strip(): raise ValueError("仅可撤销当天最新库存操作，并填写原因")
-    if db.execute("SELECT 1 FROM stock_events WHERE id>? AND reversed=0 AND kind!='reverse'",(ev,)).fetchone(): raise ValueError("存在后续库存操作，不能直接撤销")
+    if db.execute("SELECT 1 FROM stock_events WHERE id>? AND reversed=0 AND kind NOT IN ('reverse','expense')",(ev,)).fetchone(): raise ValueError("存在后续库存操作，不能直接撤销")
     new=event(db,token,r["day"],"reverse",actor,slot=r["slot"],note=reason)
     for m in db.execute("SELECT * FROM stock_moves WHERE event=? ORDER BY id DESC",(ev,)).fetchall():
         if m["batch"]:
