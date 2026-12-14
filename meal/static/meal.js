@@ -32,8 +32,8 @@ document.querySelectorAll("[data-tabs]").forEach(group => {
 document.addEventListener("click",e=>{
  const add=e.target.closest("[data-add]");if(add){const key=add.dataset.add;const target=document.querySelector('[data-entries="'+key+'"]');const tpl=document.getElementById(key+"-template");if(target&&tpl&&target.children.length<30){target.appendChild(tpl.content.cloneNode(true));target.lastElementChild.querySelector("input,select")?.focus();}return;}
  const remove=e.target.closest("[data-remove]");if(remove){const row=remove.closest("[data-entry-row]");if(row)row.remove();return;}
- const all=e.target.closest("[data-all]");if(all){const row=all.closest("[data-entry-row]");const select=row.querySelector("select[name=item]");const q=select.options[select.selectedIndex]?.dataset.quantity;if(q)row.querySelector("input[name=qty]").value=q;return;}
- const toggle=e.target.closest("[data-toggle]");if(toggle){e.preventDefault();const target=document.getElementById(toggle.dataset.toggle);if(target)target.open=!target.open;}
+ const all=e.target.closest("[data-all]");if(all){const row=all.closest("[data-entry-row]");const select=row.querySelector("select[name=item]");const q=Number(select.options[select.selectedIndex]?.dataset.quantity||0)+Number(row.querySelector("[name=buy_qty]")?.value||0);if(q>0)row.querySelector("input[name=qty]").value=Number(q.toFixed(3));return;}
+ const toggle=e.target.closest("[data-toggle]");if(toggle){e.preventDefault();const target=document.getElementById(toggle.dataset.toggle);if(target){target.open=!target.open;if(target.open)target.scrollIntoView({block:"nearest"});}}
 });
 const search=document.getElementById("stock-search");if(search)search.addEventListener("input",()=>document.querySelectorAll("[data-name]").forEach(row=>row.hidden=!row.dataset.name.toLowerCase().includes(search.value.toLowerCase())));
 
@@ -74,3 +74,36 @@ document.addEventListener("input",e=>{if(e.target.closest("[data-use-row]"))refr
 document.addEventListener("change",e=>{if(e.target.closest("[data-use-row]"))refreshUsage();if(e.target.matches("[data-expense-type]")){const gas=e.target.closest("form").querySelector("[data-gas-months]");gas.hidden=e.target.value!=="gas";}});
 document.addEventListener("click",e=>{if(e.target.closest("[data-add],[data-remove],[data-all]"))refreshUsage();});
 refreshUsage();
+
+document.addEventListener("change",e=>{
+ if(e.target.matches("[data-recipe-select]")&&e.target.value)location.assign(e.target.value);
+ if(e.target.matches("[data-raw-select]")){
+  const row=e.target.closest("[data-use-row]");
+  row.querySelectorAll("[name=buy_qty],[name=buy_amount]").forEach(x=>x.value="");
+  row.querySelector("[data-inline-buy]").open=false;
+  if(e.target.value!=="__custom__")row.querySelector("[name=raw_name]").value="";
+  refreshUsage();
+ }
+});
+document.addEventListener("click",e=>{if(e.target.closest("[data-back]"))history.back();});
+document.querySelectorAll("form").forEach(form=>{
+ if(!form.querySelector("[data-use-row]"))return;
+ form.addEventListener("submit",e=>{
+  const recipe=e.submitter?.value==="recipe", seen=new Map();
+  let invalid=null,msg="";
+  for(const row of form.querySelectorAll("[data-use-row]")){
+   const sel=row.querySelector("[data-raw-select]"), opt=sel.options[sel.selectedIndex], q=row.querySelector("[name=qty]"), name=row.querySelector("[name=raw_name]"), bq=row.querySelector("[name=buy_qty]"), ba=row.querySelector("[name=buy_amount]");
+   if(!sel.value&&!q.value&&!bq.value&&!ba.value)continue;
+   if(!sel.value){invalid=sel;msg="请选择食材";break;}
+   if(sel.value==="__custom__"&&!name.value.trim()){invalid=name;msg="请输入食材名称";break;}
+   if(!(Number(q.value)>0)){invalid=q;msg="请输入实际使用量";break;}
+   if(recipe&&(bq.value||ba.value)){invalid=bq;msg="仅保存配方不登记采购，请清空补录采购或选择制作并入库";break;}
+   if((bq.value||ba.value)&&!(Number(bq.value)>0&&Number(ba.value)>0)){invalid=bq;msg="补录采购须填写实际购入量和付款金额";break;}
+   const key=sel.value==="__custom__"?"custom:"+name.value.trim():sel.value;
+   const g=seen.get(key)||{q:0,buy:0,stock:Number(opt?.dataset.quantity)||0,row,qfield:q};
+   g.q+=Number(q.value);g.buy+=Number(bq.value)||0;seen.set(key,g);
+  }
+  if(!invalid&&!recipe){for(const g of seen.values())if(g.q>g.stock+g.buy+0.0000001){invalid=g.qfield;msg="库存不足，请补录真实采购，或仅保存配方";break;}}
+  if(invalid){e.preventDefault();const detail=invalid.closest("details");if(detail)detail.open=true;invalid.setCustomValidity(msg);invalid.reportValidity();invalid.setCustomValidity("");}
+ });
+});
