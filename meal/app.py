@@ -413,7 +413,9 @@ def create_app(config=None):
                 if action=="expense":
                     inventory.expense(c,token,core.today(),request.form["expense_category"],total,int(request.form.get("months","1")),request.form["description"].strip(),attachment,g.user["id"])
                 elif action=="purchase":
-                    names=request.form.getlist("name"); us=request.form.getlist("unit"); qs=request.form.getlist("qty"); amounts=request.form.getlist("amount")
+                    names=request.form.getlist("name"); us=request.form.getlist("unit"); qs=request.form.getlist("qty"); amounts=request.form.getlist("amount"); customs=request.form.getlist("custom_name")
+                    if customs and len(customs)!=len(names): raise ValueError("采购明细格式错误")
+                    names=[customs[i] if n=="__custom__" and customs else n for i,n in enumerate(names)]
                     if len({len(names),len(us),len(qs),len(amounts)})!=1 or len(names)>30: raise ValueError("采购明细格式错误")
                     lines=[]
                     for n,u,q,v in zip(names,us,qs,amounts):
