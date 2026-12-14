@@ -16,6 +16,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.exceptions import HTTPException
 import core
 import inventory
+import legacy
 
 ROOT = Path(__file__).resolve().parent
 ROLES = {"chef","manager"}
@@ -147,7 +148,7 @@ def create_app(config=None):
 
     def page(name,**kwargs):
         return render_template("index.html",page=name,user=g.user,csrf=session["csrf"],
-                               demo=app.config["DEMO"],today=core.today(),op_token=secrets.token_urlsafe(24),**kwargs)
+                               demo=app.config["DEMO"],today=core.today(),op_token=secrets.token_urlsafe(24),legacy_available=not app.config["DEMO"] and legacy.available(folder),**kwargs)
 
     def home_url():
         return os.environ.get("MEAL_WORKBENCH_URL","/")
@@ -157,7 +158,7 @@ def create_app(config=None):
     @app.get("/health")
     def health():
         db().execute("SELECT 1")
-        return {"ok":True,"version":"2.8.0-dev"}
+        return {"ok":True,"version":"2.9.0-dev"}
 
     @app.get("/demo/<role>")
     def demo_login(role):
@@ -661,6 +662,23 @@ def create_app(config=None):
         result,_=core.month_result(db(),month)
         trace=next((p for p in result["rows"] if p["person"]==g.user["id"]),None)
         return page("ledger",month=month,closed=bool(closed),own=own,history=history,public=public,trace=trace,summary=result.get("costs"),future_orders=result.get("future_orders",0))
+
+    @app.get("/history")
+    def history():
+        if app.config["DEMO"] or not legacy.available(folder): abort(404)
+        manager="manager" in g.user["roles"]
+        if "chef" in g.user["roles"] and not manager: abort(403)
+        month=core.valid_month(request.args.get("month","2026-12"))
+        data=legacy.history(folder,month,g.user["id"],manager)
+        return page("history",month=month,archive=data)
+
+    @app.get("/history/photo/<path:filename>")
+    def history_photo(filename):
+        if app.config["DEMO"] or not legacy.available(folder): abort(404)
+        manager="manager" in g.user["roles"]
+        if "chef" in g.user["roles"] and not manager: abort(403)
+        if not legacy.photo_allowed(folder,filename,g.user["id"],manager): abort(403)
+        return send_from_directory(folder/"legacy"/"uploads",filename)
 
     @app.get("/costs")
     def cost_overview():
