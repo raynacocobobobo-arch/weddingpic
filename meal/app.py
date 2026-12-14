@@ -157,7 +157,7 @@ def create_app(config=None):
     @app.get("/health")
     def health():
         db().execute("SELECT 1")
-        return {"ok":True,"version":"2.6.0-dev"}
+        return {"ok":True,"version":"2.7.0-dev"}
 
     @app.get("/demo/<role>")
     def demo_login(role):
@@ -324,7 +324,8 @@ def create_app(config=None):
         selected_week=(date.fromisoformat(day)-timedelta(days=date.fromisoformat(day).weekday())).isoformat()
         library={k:[r[0] for r in db().execute("SELECT name FROM dishes WHERE category=? ORDER BY name",(k,))] for k in core.CATS}
         data={d:{s:core.get_menu(db(),d,s) for s in core.SLOTS} for d in days}
-        return page("edit_menus",week=start,selected_week=selected_week,day=day,slot=slot,days=days,cells=cells,data=data,library=library,
+        editable=day>=core.today() and core.now()<core.cutoff(db(),day,slot) and not db().execute("SELECT 1 FROM closings WHERE month=?",(day[:7],)).fetchone() and (not core.setting(db(),"go_live") or day>=core.setting(db(),"go_live"))
+        return page("edit_menus",week=start,selected_week=selected_week,day=day,slot=slot,days=days,cells=cells,data=data,library=library,editable=editable,
                     menu=core.get_menu(db(),day,slot),
                     prev=(date.fromisoformat(start)-timedelta(days=7)).isoformat(),
                     next=(date.fromisoformat(start)+timedelta(days=7)).isoformat())
@@ -338,7 +339,32 @@ def create_app(config=None):
         slot=request.form["slot"]
         with write() as c:
             action=request.form.get("action","save")
-            if action=="publish":
+            if action=="item":
+                choice=request.form.get("choice","")
+                previous=request.form.get("previous") or None
+                category=request.form.get("category","")
+                if category=="staple":
+                    if not choice:
+                        if not previous: raise ValueError("请选择主食")
+                        category=previous
+                        name=""
+                    else:
+                        category,sep,name=choice.partition("|")
+                        if not sep: raise ValueError("主食选择错误")
+                    staples=("rice","bun","bread","noodle","bao","dumpling")
+                    if category not in staples or (previous and previous not in staples): raise ValueError("主食类别错误")
+                else:
+                    name=choice
+                    previous=None
+                if name=="__custom__":
+                    name=request.form.get("custom","").strip()
+                    if not name: raise ValueError("请输入自定义菜名")
+                core.save_menu_item(c,day,slot,category,name,g.user["id"],previous=previous)
+                flash("已保存菜品")
+            elif action=="stop":
+                core.save_menu_item(c,day,slot,None,"",g.user["id"],stop=request.form.get("stop")=="1")
+                flash("已停餐" if request.form.get("stop")=="1" else "已取消停餐")
+            elif action=="publish":
                 core.publish_week(c,start,g.user["id"])
                 flash("本周已发布的菜单对员工可见")
             elif action=="copy_week":
@@ -621,7 +647,7 @@ def create_app(config=None):
 
     @app.get("/ledger")
     def ledger():
-        if "chef" in g.user["roles"] and "manager" not in g.user["roles"]: return redirect(url_for("cost_overview"))
+        if "chef" in g.user["roles"] and "manager" not in g.user["roles"]: return redirect(url_for("kitchen"))
         month=core.valid_month(request.args.get("month",core.today()[:7]))
         a,b=core.month_days(month)
         closed=db().execute("SELECT 1 FROM closings WHERE month=?",(month,)).fetchone()
@@ -662,12 +688,9 @@ def create_app(config=None):
 
     @app.get("/costs")
     def cost_overview():
-        require("chef","manager")
+        require("manager")
         month=core.valid_month(request.args.get("month",core.today()[:7]))
         result,closed=core.month_result(db(),month)
-        if "manager" not in g.user["roles"]:
-            x=result.get("costs") or {}
-            result={"costs":{k:x[k] for k in ("salary","salary_base","salary_confirmed","salary_state","salary_reason","salary_note") if k in x},"issues":[]}
         return page("costs",month=month,result=result,closed=closed)
 
     @app.get("/api/costs")
@@ -684,16 +707,7 @@ def create_app(config=None):
         amount=core.cents(request.form["amount"])
         with write() as c:
             core.confirm_salary(c,month,amount,g.user["id"],request.form.get("reason",""))
-        flash("已发布本月工资，厨师可查看并确认")
-        return redirect(url_for("cost_overview",month=month))
-
-    @app.post("/costs/salary/ack")
-    def salary_ack():
-        require("chef")
-        month=core.valid_month(request.form["month"])
-        with write() as c:
-            core.acknowledge_salary(c,month,g.user["id"],int(request.form["expected"]),request.form["state"],request.form.get("note",""))
-        flash("已记录工资反馈")
+        flash("本月工资已核定")
         return redirect(url_for("cost_overview",month=month))
 
     @app.get("/manage/person")
