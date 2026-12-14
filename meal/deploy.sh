@@ -20,7 +20,12 @@ chmod 600 .env
 if ! grep -Eq '^MEAL_GO_LIVE=[0-9]{4}-[0-9]{2}-[0-9]{2}$' .env; then
   echo "Set MEAL_GO_LIVE first." >&2; exit 2
 fi
-mkdir -p data/uploads backups
+mkdir -p data/uploads backups receipt-notify
+# Compose creates the mount only after it exists; set owner for the nonroot app user.
+recovery_dir="$(docker compose config --format json | python3 -c 'import sys,json; d=json.load(sys.stdin); print(next(v["source"] for v in d["services"]["meal"]["volumes"] if v["target"]=="/app/receipt-recovery"))')"
+mkdir -p "$recovery_dir"
+chown 10001:10001 "$recovery_dir"
+chmod 700 "$recovery_dir"
 chown -R 10001:10001 data
 if [ -f data/meal.db ]; then bash backup.sh; fi
 docker compose config --quiet
