@@ -11,3 +11,13 @@ document.querySelectorAll("select[data-custom]").forEach(function (select) {
   select.addEventListener("change", sync);
   sync();
 });
+
+// Extra staple rows are revealed one at a time, not a wall of empty fields.
+const addStaple = document.getElementById("add-staple");
+if (addStaple) {
+  const rows = Array.from(document.querySelectorAll("#extra-staples [data-staple-row]"));
+  rows.forEach(row => { if (!row.querySelector("select").value) row.hidden = true; });
+  function updateAdd() { addStaple.hidden = !rows.some(row => row.hidden); }
+  addStaple.addEventListener("click", () => { const row = rows.find(row => row.hidden); if (row) { row.hidden = false; row.querySelector("select").focus(); } updateAdd(); });
+  updateAdd();
+}
