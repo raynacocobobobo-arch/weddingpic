@@ -318,6 +318,11 @@ def close_month(db,month,actor):
     if db.execute("SELECT 1 FROM stock_events WHERE day<? AND substr(day,1,7) NOT IN (SELECT month FROM closings) LIMIT 1",(month+"-01",)).fetchone() or db.execute("SELECT 1 FROM orders WHERE day<? AND state IN ('booked','pending') AND substr(day,1,7) NOT IN (SELECT month FROM closings) LIMIT 1",(month+"-01",)).fetchone(): raise ValueError("请先结算更早有业务的月份")
     result=preview(db,month)
     if result["issues"]: raise ValueError("请先核对："+"；".join(result["issues"]))
+    # Default monthly salary is included automatically; a finance override remains optional.
+    if not db.execute("SELECT 1 FROM settings WHERE key=?",("salary:"+month,)).fetchone():
+        db.execute("INSERT OR IGNORE INTO settings VALUES(?,?)",("salary_base:"+month,str(result["costs"]["salary_base"])))
+        db.execute("INSERT INTO settings VALUES(?,?)",("salary:"+month,str(result["costs"]["salary"])))
+        record(db,actor,"salary.auto",month+" "+money(result["costs"]["salary"]))
     db.execute("INSERT INTO closings VALUES(?,?,?,?)",(month,dump(result),actor,stamp()))
     for p in result["rows"]:
         db.execute("""INSERT INTO bills(month,person,name,food,common,total,details)
