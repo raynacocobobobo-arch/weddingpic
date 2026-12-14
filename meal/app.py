@@ -152,7 +152,7 @@ def create_app(config=None):
     @app.get("/health")
     def health():
         db().execute("SELECT 1")
-        return {"ok":True,"version":"2.1.0-dev"}
+        return {"ok":True,"version":"2.2.0-dev"}
 
     @app.get("/demo/<role>")
     def demo_login(role):
@@ -194,12 +194,12 @@ def create_app(config=None):
 
     @app.get("/")
     def home():
-        if "manager" in g.user["roles"]: return redirect(url_for("manage"))
-        if "chef" in g.user["roles"]: return redirect(url_for("kitchen"))
+        if "chef" in g.user["roles"] and "manager" not in g.user["roles"]: return redirect(url_for("kitchen"))
         return employee()
 
     @app.get("/eat")
     def employee():
+        if "chef" in g.user["roles"] and "manager" not in g.user["roles"]: return redirect(url_for("kitchen"))
         day=date_arg()
         person=g.user["id"]
         result=core.preview(db(),core.today()[:7])
@@ -209,6 +209,7 @@ def create_app(config=None):
 
     @app.post("/order")
     def order():
+        if "chef" in g.user["roles"] and "manager" not in g.user["roles"]: abort(403,"厨师用餐免费，不参加员工计费订餐")
         day=core.valid_day(request.form["day"])
         slot=request.form["slot"]
         with write() as c:
@@ -341,7 +342,24 @@ def create_app(config=None):
                 core.save_menu(c,day,slot,old["items"],old["closed"],False,g.user["id"])
                 flash("已复制上周同一餐次")
             else:
-                core.save_menu(c,day,slot,{k:request.form.get(k,"") for k in core.CATS},
+                items={k:request.form.get(k,"") for k in core.CATS}
+                if request.form.get("picker")=="1":
+                    items={}
+                    for k in ("meat","veg","special","soup","other"):
+                        v=request.form.get("pick_"+k,"")
+                        if v=="__custom__": v=request.form.get("custom_"+k,"")
+                        if v.strip(): items[k]=v.strip()
+                    for n in range(1,4):
+                        choice=request.form.get("staple_"+str(n),"")
+                        if not choice: continue
+                        k,sep,v=choice.partition("|")
+                        if not sep or k not in ("rice","bun","bread","noodle","bao","dumpling"): raise ValueError("主食选择错误")
+                        if v=="__custom__": v=request.form.get("staple_custom_"+str(n),"").strip()
+                        if not v: raise ValueError("请输入自定义主食名称")
+                        if k in items: raise ValueError("同一计费类别主食请选择一次，可在自定义中填写多个名称")
+                        items[k]=v
+                    if request.form.get("closed")=="1": items={}
+                core.save_menu(c,day,slot,items,
                                request.form.get("closed")=="1",request.form.get("save_common")=="1",g.user["id"])
                 flash("菜单已保存")
         return redirect(url_for("edit_menus",week=center,day=day,slot=slot))
@@ -468,7 +486,9 @@ def create_app(config=None):
             own=next((p for p in core.preview(db(),month)["rows"] if p["person"]==g.user["id"]),None)
         history=db().execute("SELECT month,total,paid FROM bills WHERE person=? ORDER BY month DESC",(g.user["id"],)).fetchall()
         public=db().execute("SELECT id,day,description,amount,attachment FROM receipts WHERE day>=? AND day<? AND void=0 ORDER BY day DESC",(a,b)).fetchall()
-        return page("ledger",month=month,closed=bool(closed),own=own,history=history,public=public)
+        result,_=core.month_result(db(),month)
+        trace=next((p for p in result["rows"] if p["person"]==g.user["id"]),None)
+        return page("ledger",month=month,closed=bool(closed),own=own,history=history,public=public,trace=trace,summary=result.get("costs"),future_orders=result.get("future_orders",0))
 
     @app.get("/feedback")
     def feedback():
@@ -500,8 +520,7 @@ def create_app(config=None):
         require("chef","manager")
         month=core.valid_month(request.args.get("month",core.today()[:7]))
         result,closed=core.month_result(db(),month)
-        proposal=db().execute("SELECT * FROM salary_requests WHERE month=?",(month,)).fetchone()
-        return page("costs",month=month,result=result,closed=closed,proposal=proposal)
+        return page("costs",month=month,result=result,closed=closed)
 
     @app.get("/api/costs")
     def cost_api():
@@ -512,17 +531,31 @@ def create_app(config=None):
 
     @app.post("/costs/salary")
     def salary():
-        require("chef","manager")
+        require("manager")
         month=core.valid_month(request.form["month"])
         amount=core.cents(request.form["amount"])
         with write() as c:
-            if "manager" in g.user["roles"]:
-                core.confirm_salary(c,month,amount,g.user["id"])
-                flash("已确认本月工资并计入公共成本")
-            else:
-                core.submit_salary(c,month,amount,g.user["id"])
-                flash("已提交工资，等待财务管理确认")
+            core.confirm_salary(c,month,amount,g.user["id"],request.form.get("reason",""))
+        flash("已发布本月工资，厨师可查看并确认")
         return redirect(url_for("cost_overview",month=month))
+
+    @app.post("/costs/salary/ack")
+    def salary_ack():
+        require("chef")
+        month=core.valid_month(request.form["month"])
+        with write() as c:
+            core.acknowledge_salary(c,month,g.user["id"],int(request.form["expected"]),request.form["state"],request.form.get("note",""))
+        flash("已记录工资反馈")
+        return redirect(url_for("cost_overview",month=month))
+
+    @app.get("/manage/person")
+    def person_bill():
+        require("manager")
+        month=core.valid_month(request.args.get("month",core.today()[:7]))
+        result,closed=core.month_result(db(),month)
+        own=next((p for p in result["rows"] if p["person"]==request.args.get("person")),None)
+        if not own: abort(404)
+        return page("person_bill",month=month,closed=closed,own=own,trace=own,summary=result.get("costs"))
 
     @app.get("/manage")
     def manage():
