@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS stock_batches(
  id INTEGER PRIMARY KEY, item INTEGER NOT NULL REFERENCES stock_items(id),
  event INTEGER NOT NULL REFERENCES stock_events(id), qty INTEGER NOT NULL CHECK(qty>=0),
  value INTEGER NOT NULL CHECK(value>=0));
+CREATE TABLE IF NOT EXISTS stock_event_order(event INTEGER PRIMARY KEY REFERENCES stock_events(id), position INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS stock_revisions(id INTEGER PRIMARY KEY, day TEXT NOT NULL, actor TEXT NOT NULL, reason TEXT NOT NULL, payload TEXT NOT NULL, created TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS recipes(item INTEGER PRIMARY KEY REFERENCES stock_items(id), ingredients TEXT NOT NULL, output INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS meal_actual(
@@ -185,7 +186,7 @@ def make_batch(db,token,day,name,unit,output,ingredients,remember,actor):
         save_recipe(db,name,unit,output,ingredients,actor)
     core.record(db,actor,"stock.batch",ev)
 
-def finish_meal(db,token,day,slot,lines,free,reason,actor,historical=False):
+def finish_meal(db,token,day,slot,lines,free,reason,actor,historical=False,before_event=None):
     if slot not in core.SLOTS or core.now()<core.cutoff(db,day,slot): raise ValueError("订餐截止后才能完成该餐")
     if db.execute("SELECT 1 FROM meal_actual WHERE day=? AND slot=?",(day,slot)).fetchone(): raise ValueError("该餐已完成，请勿重复登记")
     if db.execute("SELECT 1 FROM orders WHERE day=? AND slot=? AND state='pending'",(day,slot)).fetchone(): raise ValueError("请先处理补餐申请")
@@ -213,7 +214,10 @@ def finish_meal(db,token,day,slot,lines,free,reason,actor,historical=False):
         if q!=(booked_qty.get(k,0)+free.get(k,0))*500: raise ValueError(core.CATS[k][0]+"成品使用量须等于已订及免费餐数量，剩余留库存或单独销账")
     if day!=core.today() and (not historical or not reason.strip()): raise ValueError("历史餐次须由财务补录并注明原因")
     ev=event(db,token,day,"meal",actor,slot,note=reason.strip(),historical=historical)
-    if day!=core.today():
+    if before_event is not None:
+        if not historical or not reason.strip(): raise ValueError("调整历史顺序须由财务说明原因")
+        place_event(db,day,ev,before_event)
+    if day!=core.today() or before_event is not None:
         requested=[dict(item=int(x["item"]),dq=-qty(x["qty"],get_item(db,x["item"])["unit"]),category=x["category"]) for x in lines]
         replay_open(db,day,actor,reason,overrides={ev:requested})
     else:
@@ -223,16 +227,31 @@ def finish_meal(db,token,day,slot,lines,free,reason,actor,historical=False):
     db.execute("INSERT INTO meal_actual VALUES(?,?,?,?,?)",(day,slot,ev,core.dump(free),reason.strip()))
     core.record(db,actor,"stock.meal",ev)
 
+def chronological_events(db,day):
+    return [dict(r) for r in db.execute("""SELECT e.*,COALESCE(o.position,e.id) position FROM stock_events e
+        LEFT JOIN stock_event_order o ON o.event=e.id WHERE e.day=? AND e.reversed=0 AND e.kind NOT IN ('expense','reverse')
+        ORDER BY position,e.id""",(day,))]
+
+def place_event(db,day,ev,before):
+    ids=[r["id"] for r in chronological_events(db,day) if r["id"]!=ev]
+    if before!=0:
+        if before not in ids: raise ValueError("所选历史流水已经变化，请刷新")
+        ids.insert(ids.index(before),ev)
+    else:
+        ids.append(ev)
+    for i,e in enumerate(ids,1):
+        db.execute("INSERT INTO stock_event_order VALUES(?,?) ON CONFLICT(event) DO UPDATE SET position=excluded.position",(e,i))
+
 def replay_open(db,day,actor,reason,overrides=None,exclude=None):
     """Revalue unclosed stock history from the selected date. All writes atomic.
-    Existing same-day order is preserved; late entry is appended to that day's events.
+    Existing same-day order is preserved; finance can choose the real position of a late entry.
     """
     core.check_open(db,day)
     if db.execute("SELECT 1 FROM closings WHERE month>=?",(day[:7],)).fetchone():
         raise ValueError("受影响月份已有月结，不允许重算")
     overrides=overrides or {}; exclude=set(exclude or ())
-    events=[dict(r) for r in db.execute("""SELECT * FROM stock_events WHERE day>=? AND reversed=0
-        AND kind NOT IN ('reverse','expense') ORDER BY day,id""",(day,))]
+    events=[dict(r) for r in db.execute("""SELECT e.*,COALESCE(o.position,e.id) position FROM stock_events e LEFT JOIN stock_event_order o ON o.event=e.id WHERE e.day>=? AND e.reversed=0
+        AND e.kind NOT IN ('reverse','expense') ORDER BY e.day,position,e.id""",(day,))]
     plans={}
     for e in events:
         plans[e["id"]]=[dict(r) for r in db.execute("SELECT * FROM stock_moves WHERE event=? ORDER BY id",(e["id"],))]
@@ -302,7 +321,8 @@ def reverse_latest(db,token,ev,reason,actor):
     r=db.execute("SELECT * FROM stock_events WHERE id=? AND reversed=0 AND kind!='reverse'",(ev,)).fetchone()
     if r and r["kind"]=="expense": raise ValueError("运营费用请在财务费用页面更正")
     if not r or r["day"]!=core.today() or not reason.strip(): raise ValueError("仅可撤销当天最新库存操作，并填写原因")
-    if db.execute("SELECT 1 FROM stock_events WHERE id>? AND reversed=0 AND kind NOT IN ('reverse','expense')",(ev,)).fetchone(): raise ValueError("存在后续库存操作，不能直接撤销")
+    ordered=chronological_events(db,r["day"])
+    if not ordered or ordered[-1]["id"]!=ev: raise ValueError("存在后续库存操作，不能直接撤销")
     new=event(db,token,r["day"],"reverse",actor,slot=r["slot"],note=reason)
     for m in db.execute("SELECT * FROM stock_moves WHERE event=? ORDER BY id DESC",(ev,)).fetchall():
         if m["batch"]:
