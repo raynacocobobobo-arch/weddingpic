@@ -6,6 +6,7 @@ import json
 import os
 import re
 import secrets
+import subprocess
 import time
 from contextlib import contextmanager, closing
 from datetime import date, timedelta
@@ -124,7 +125,7 @@ def create_app(config=None):
             session["uid"]=identity["id"]
             session["csrf"]=secrets.token_urlsafe(32)
         if request.method=="POST":
-            if not hmac.compare_digest(str(request.form.get("csrf","")),str(session.get("csrf","!"))):
+            if not hmac.compare_digest(str(request.headers.get("X-CSRF-Token","") if request.endpoint=="recognize_receipt" else request.form.get("csrf","")),str(session.get("csrf","!"))):
                 abort(403,"页面已失效，请刷新重试")
         # Stable identity from gateway, roles are never stored in the employee database.
         conn=db()
@@ -158,7 +159,7 @@ def create_app(config=None):
     @app.get("/health")
     def health():
         db().execute("SELECT 1")
-        return {"ok":True,"version":"2.9.0-dev"}
+        return {"ok":True,"version":"2.10.0-dev"}
 
     @app.get("/demo/<role>")
     def demo_login(role):
@@ -416,18 +417,37 @@ def create_app(config=None):
                 flash("菜单已保存")
         return redirect(url_for("edit_menus",week=center,day=day,slot=slot))
 
-    def save_attachment():
+    @app.post("/receipt/recognize")
+    def recognize_receipt():
+        """Local OCR, raw request body only: never writes receipt images to app storage."""
+        require("chef","manager")
+        if request.mimetype not in ("image/jpeg","image/png","image/webp","application/octet-stream"):
+            return {"error":"仅支持 JPG、PNG、WebP 图片"},400
+        data=request.get_data(cache=False)
+        if not data or len(data)>8*1024*1024:
+            return {"error":"图片须小于8MB"},400
+        if not (data.startswith(b"\xff\xd8\xff") or data.startswith(b"\x89PNG\r\n\x1a\n") or (data.startswith(b"RIFF") and data[8:12]==b"WEBP")):
+            return {"error":"图片格式不支持"},400
+        try:
+            # Tesseract receives the image via stdin and returns text via stdout.
+            result=subprocess.run(["tesseract","stdin","stdout","-l","chi_sim+eng","--psm","6"],
+                                  input=data,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                                  timeout=18,check=True,env={**os.environ,"OMP_THREAD_LIMIT":"1"})
+        except (OSError,subprocess.SubprocessError):
+            return {"error":"识别暂不可用，请手动填写"},503
+        recognized=result.stdout.decode("utf-8",errors="replace").strip()[:8000]
+        # Suggest only an unambiguous labelled total; never fabricate line quantities or prices.
+        totals=set()
+        for line in recognized.splitlines():
+            m=re.search(r"(?:实付|实收|应付|付款金额|合计|总计)\s*[:：]?\s*[¥￥]?\s*(\d{1,7}(?:\.\d{1,2})?)\s*元?\s*$",line)
+            if m:
+                totals.add(m.group(1))
+        total=next(iter(totals)) if len(totals)==1 else None
+        return {"text":recognized,"total":total}
+
+    def reject_attachment():
         f=request.files.get("attachment")
-        if not f or not f.filename: return None
-        data=f.read(10*1024*1024+1)
-        if len(data)>10*1024*1024: raise ValueError("凭证不能超过10MB")
-        if data.startswith(b"\xff\xd8\xff"): ext=".jpg"
-        elif data.startswith(b"\x89PNG\r\n\x1a\n"): ext=".png"
-        elif data.startswith(b"RIFF") and data[8:12]==b"WEBP": ext=".webp"
-        else: raise ValueError("凭证仅支持 JPG、PNG、WebP 图片")
-        name=secrets.token_hex(20)+ext
-        (uploads/name).write_bytes(data)
-        return name
+        if f and f.filename: raise ValueError("新版不保存照片，请刷新页面并使用拍照识别")
 
     def rows_form(c=None,allow_custom=False,recipe_only=False):
         ids=request.form.getlist("item")
@@ -468,7 +488,7 @@ def create_app(config=None):
         attachment=None
         try:
             with write() as c:
-                attachment=save_attachment()
+                reject_attachment()
                 action=request.form.get("action","purchase")
                 token=request.form["op_token"]
                 total=core.cents(request.form.get("total") or "0")
@@ -512,7 +532,7 @@ def create_app(config=None):
                 if request.form.get("action")=="void":
                     inventory.void_expense(c,int(request.form["event"]),request.form.get("reason",""),g.user["id"])
                 else:
-                    attachment=save_attachment()
+                    reject_attachment()
                     day=core.valid_day(request.form["pay_day"])
                     category=request.form["expense_category"]
                     months=int(request.form.get("months","1")) if category=="gas" else 1
