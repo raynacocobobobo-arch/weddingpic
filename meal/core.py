@@ -190,6 +190,38 @@ def save_menu(db,day,slot,items,closed,save_common,actor):
                 if name.strip(): db.execute("INSERT OR IGNORE INTO dishes VALUES(?,?)",(k,name.strip()))
     record(db,actor,"menu.save",day+" "+slot)
 
+def save_menu_item(db,day,slot,category,name,actor,previous=None,stop=None):
+    check_open(db,day)
+    if slot not in SLOTS or day<today() or now()>=cutoff(db,day,slot): raise ValueError("该餐已截止，不能修改菜单")
+    if db.execute("SELECT 1 FROM meal_actual WHERE day=? AND slot=?",(day,slot)).fetchone(): raise ValueError("该餐已核算")
+    old=get_menu(db,day,slot)
+    items=dict(old["items"]) if old else {}
+    if stop is not None:
+        if stop:
+            save_menu(db,day,slot,{},True,False,actor)
+            db.execute("UPDATE menus SET published=1 WHERE day=? AND slot=?",(day,slot))
+        elif old and old["closed"]:
+            db.execute("DELETE FROM menus WHERE day=? AND slot=?",(day,slot))
+        record(db,actor,"menu.stop",day+" "+slot+" "+str(stop))
+        return
+    if old and old["closed"]: raise ValueError("请先取消停餐")
+    if category not in CATS or (previous and previous not in CATS): raise ValueError("菜品类别错误")
+    name=name.strip()
+    if previous and previous!=category:
+        if category in items: raise ValueError("该主食类别已安排，请直接修改该项")
+        items.pop(previous,None)
+    if name: items[category]=name
+    else: items.pop(category,None)
+    if not items:
+        if db.execute("SELECT 1 FROM orders WHERE day=? AND slot=? AND state IN ('booked','pending')",(day,slot)).fetchone(): raise ValueError("已有订餐，不能清空菜单")
+        db.execute("DELETE FROM menus WHERE day=? AND slot=?",(day,slot))
+        record(db,actor,"menu.clear",day+" "+slot)
+        return
+    save_menu(db,day,slot,items,False,False,actor)
+    if name: db.execute("INSERT OR IGNORE INTO dishes VALUES(?,?)",(category,name))
+    db.execute("UPDATE menus SET published=1 WHERE day=? AND slot=?",(day,slot))
+    record(db,actor,"menu.item",day+" "+slot+" "+category+" "+name)
+
 def publish_week(db,start,actor):
     valid_day(start)
     end=(date.fromisoformat(start)+timedelta(days=7)).isoformat()
@@ -353,7 +385,12 @@ def confirm_salary(db,month,amount,actor,reason=""):
                ("salary:"+month,str(amount)))
     db.execute("INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                ("salary_reason:"+month,reason))
-    if not old or int(old[0])!=amount:
+    ack=db.execute("SELECT * FROM salary_ack WHERE month=?",(month,)).fetchone()
+    if ack and ack["state"]=="disputed":
+        if not reason: raise ValueError("此前工资存在异议，请财务填写核对依据")
+        record(db,actor,"salary.resolve",dump({"month":month,"previous":dict(ack),"reason":reason}))
+        db.execute("DELETE FROM salary_ack WHERE month=?",(month,))
+    elif not old or int(old[0])!=amount:
         db.execute("DELETE FROM salary_ack WHERE month=?",(month,))
     record(db,actor,"salary.confirm",month+" "+money(amount)+" "+reason)
 
