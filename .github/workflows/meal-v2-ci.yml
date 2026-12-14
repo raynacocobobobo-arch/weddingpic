@@ -26,3 +26,11 @@ jobs:
       - run: python -m compileall -q .
       - run: python -m unittest discover -s tests -v
       - run: bash -n deploy.sh backup.sh rollback.sh
+      - run: docker build -t enwan-meal-ci .
+      - name: Production container smoke test
+        run: |
+          docker run -d --name meal-ci -p 127.0.0.1:18087:8087 -e MEAL_SECRET_KEY=ci-secret-key-not-for-production-123456789 -e MEAL_GATEWAY_KEY=ci-gateway-key-not-for-production-987654321 -e MEAL_GO_LIVE=2030-01-01 enwan-meal-ci
+          trap 'docker logs meal-ci; docker rm -f meal-ci' EXIT
+          for n in $(seq 1 30); do curl -fsS http://127.0.0.1:18087/health && break; sleep 1; done
+          curl -fsS http://127.0.0.1:18087/health
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18087/)" = 401
