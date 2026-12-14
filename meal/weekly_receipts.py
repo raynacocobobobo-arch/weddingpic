@@ -221,10 +221,17 @@ def command_notify(payload):
     p=subprocess.run([cmd],input=core.dump(payload).encode(),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30)
     return p.returncode==0
 if __name__=="__main__":
-    import argparse,fcntl
-    p=argparse.ArgumentParser();p.add_argument("--data",default=os.getenv("MEAL_DATA_DIR","data"));args=p.parse_args()
+    import argparse,fcntl,sys,time as clock
+    p=argparse.ArgumentParser();p.add_argument("--data",default=os.getenv("MEAL_DATA_DIR","data"));p.add_argument("--loop",action="store_true");args=p.parse_args()
     folder=Path(args.data)
     with (folder/".receipt-worker.lock").open("a") as lock:
         try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError: raise SystemExit(0)
-        run(folder,command_notify if os.getenv("MEAL_RECEIPT_NOTIFY_CMD") else None)
+        while True:
+            try:
+                run(folder,command_notify if os.getenv("MEAL_RECEIPT_NOTIFY_CMD") else None)
+            except Exception as exc:
+                if not args.loop: raise
+                print("receipt worker:",type(exc).__name__,str(exc),file=sys.stderr,flush=True)
+            if not args.loop: break
+            clock.sleep(60)
