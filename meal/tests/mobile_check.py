@@ -114,6 +114,12 @@ def run():
                     page.screenshot(path=str(out/f"{width}-menu.png"))
                     check(page,"/kitchen/use?day=2030-01-07&slot=lunch",base)
                     check(page,"/demo/manager",base)
+                    nav=page.locator(".bottom-nav").inner_text().split()
+                    assert nav==["订餐","菜单","账单","日账","库存"],nav
+                    check(page,"/ledger",base)
+                    assert page.url.split("?")[0].endswith("/manage")
+                    assert page.locator(".bottom-nav").inner_text().split()==nav
+                    assert "结算前需处理" not in page.locator("main").inner_text()
                     check(page,"/manage/daily",base)
                     page.screenshot(path=str(out/f"{width}-daily.png"))
                     check(page,"/manage/expenses",base)
