@@ -1,0 +1,28 @@
+name: Meal V2 tests
+on:
+  push:
+    branches:
+      - meal/v2-development
+      - meal/v2-production
+    paths:
+      - 'meal/**'
+      - '.github/workflows/meal-v2-ci.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: meal
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+      - run: python -m compileall -q .
+      - run: python -m unittest discover -s tests -v
+      - run: bash -n deploy.sh backup.sh rollback.sh
