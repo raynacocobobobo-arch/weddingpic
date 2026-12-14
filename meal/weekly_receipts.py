@@ -80,7 +80,7 @@ def register(c,folder,event,name):
 def cutoff_for(at):
     if at.tzinfo is None: at=at.replace(tzinfo=core.TZ)
     at=at.astimezone(core.TZ)
-    end=datetime.combine(at.date()+timedelta(days=(6-at.weekday())%7),time(20),core.TZ)
+    end=datetime.combine(at.date()+timedelta(days=(6-at.weekday())%7),time(21),core.TZ)
     return end+timedelta(days=7) if at>=end else end
 def snapshot(c,row):
     r=c.execute("""SELECT r.*,e.id event,e.kind,e.note FROM receipts r JOIN stock_events e ON e.receipt=r.id
@@ -208,7 +208,7 @@ def run(folder,notify=None,now=None):
                     n=c.execute("SELECT * FROM weekly_notices WHERE batch=? AND person=?",(b["id"],uid)).fetchone()
                     if n["state"]=="sent": continue
                     c.execute("UPDATE weekly_notices SET attempts=attempts+1,updated=? WHERE batch=? AND person=?",(core.stamp(),b["id"],uid))
-                msg=f"恩万餐厅凭证周移交：{b['cutoff'][:10]} 20:00，{s['count']}笔账目、{s['photos']}张凭证、{b['parts']}个分包，有效实付 {core.money(s['total'])} 元。请进入餐厅→日账→每周凭证移交下载全部分包并确认保存。"
+                msg=f"恩万餐厅凭证周移交：{b['cutoff'][:10]} {b['cutoff'][11:16]}，{s['count']}笔账目、{s['photos']}张凭证、{b['parts']}个分包，有效实付 {core.money(s['total'])} 元。请进入餐厅→日账→每周凭证移交下载全部分包并确认保存。"
                 try: ok=notify(dict(key="meal:receipts:"+b["id"]+":"+uid,person=uid,message=msg,url=os.getenv("MEAL_RECEIPT_LINK","")))
                 except Exception: ok=False
                 if ok:
