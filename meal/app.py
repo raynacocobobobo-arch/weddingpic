@@ -157,7 +157,7 @@ def create_app(config=None):
     @app.get("/health")
     def health():
         db().execute("SELECT 1")
-        return {"ok":True,"version":"2.4.0-dev"}
+        return {"ok":True,"version":"2.5.0-dev"}
 
     @app.get("/demo/<role>")
     def demo_login(role):
@@ -382,16 +382,31 @@ def create_app(config=None):
         (uploads/name).write_bytes(data)
         return name
 
-    def rows_form():
+    def rows_form(c=None,allow_custom=False,recipe_only=False):
         ids=request.form.getlist("item")
         amounts=request.form.getlist("qty")
         categories=request.form.getlist("category")
         if len(ids)!=len(amounts) or (categories and len(ids)!=len(categories)) or len(ids)>30: raise ValueError("明细格式错误")
-        rows=[]
+        extras={k:request.form.getlist(k) for k in ("raw_name","raw_unit","buy_qty","buy_amount")}
+        if any(v and len(v)!=len(ids) for v in extras.values()): raise ValueError("原料明细格式错误")
+        def extra(k,i): return extras[k][i].strip() if extras[k] else ""
+        rows=[]; purchases=[]
         for i,(item,q) in enumerate(zip(ids,amounts)):
             if not item and not q: continue
             if not item or not q: raise ValueError("请完整填写食材及使用数量")
-            rows.append({"item":int(item),"qty":q,"category":categories[i] if categories else ""})
+            if item=="__custom__":
+                if not allow_custom: raise ValueError("请从食材中选择")
+                item=inventory.ensure_item(c,extra("raw_name",i),extra("raw_unit",i),"raw")
+            item=int(item)
+            buyq,buyamount=extra("buy_qty",i),extra("buy_amount",i)
+            if buyq or buyamount:
+                if not allow_custom or recipe_only: raise ValueError("仅保存配方时请勿填写采购")
+                r=inventory.get_item(c,item)
+                if r["kind"]!="raw" or not buyq or not buyamount: raise ValueError("补录采购须填写实际购入数量及付款金额")
+                purchases.append(dict(name=r["name"],unit=r["unit"],qty=buyq,amount=core.cents(buyamount)))
+            rows.append({"item":item,"qty":q,"category":categories[i] if categories else ""})
+        if purchases:
+            inventory.purchase(c,request.form["op_token"]+":purchase",core.today(),purchases,sum(x["amount"] for x in purchases),None,g.user["id"])
         return rows
 
     @app.get("/purchases")
@@ -410,8 +425,7 @@ def create_app(config=None):
                 action=request.form.get("action","purchase")
                 token=request.form["op_token"]
                 total=core.cents(request.form["total"])
-                if action=="expense":
-                    inventory.expense(c,token,core.today(),request.form["expense_category"],total,int(request.form.get("months","1")),request.form["description"].strip(),attachment,g.user["id"])
+                if action=="expense": abort(403,"运营费用请在财务端登记")
                 elif action=="purchase":
                     names=request.form.getlist("name"); us=request.form.getlist("unit"); qs=request.form.getlist("qty"); amounts=request.form.getlist("amount"); customs=request.form.getlist("custom_name")
                     if customs and len(customs)!=len(names): raise ValueError("采购明细格式错误")
@@ -429,6 +443,39 @@ def create_app(config=None):
             raise
         return redirect(url_for("purchases"))
 
+    @app.get("/manage/expenses")
+    def expenses():
+        require("manager")
+        month=core.valid_month(request.args.get("month",core.today()[:7]))
+        a,b=core.month_days(month)
+        rows=[dict(r) for r in db().execute("""SELECT e.id,e.day,e.note,e.reversed,r.amount,r.attachment,e.receipt,o.category,o.amount allocated,
+           (SELECT COUNT(*) FROM operating_expenses WHERE receipt=e.receipt) months
+           FROM operating_expenses o JOIN stock_events e ON e.receipt=o.receipt JOIN receipts r ON r.id=e.receipt
+           WHERE o.month=? ORDER BY e.day DESC,e.id DESC""",(month,))]
+        return page("expenses",month=month,rows=rows,pay_day=min(core.today(),(date.fromisoformat(b)-timedelta(days=1)).isoformat()),closed=bool(db().execute("SELECT 1 FROM closings WHERE month=?",(month,)).fetchone()))
+
+    @app.post("/manage/expenses")
+    def expense_save():
+        require("manager")
+        month=core.valid_month(request.form["month"])
+        attachment=None
+        try:
+            with write() as c:
+                if request.form.get("action")=="void":
+                    inventory.void_expense(c,int(request.form["event"]),request.form.get("reason",""),g.user["id"])
+                else:
+                    attachment=save_attachment()
+                    day=core.valid_day(request.form["pay_day"])
+                    category=request.form["expense_category"]
+                    months=int(request.form.get("months","1")) if category=="gas" else 1
+                    if day[:7]!=month: raise ValueError("付款日期须属于当前所选月份")
+                    inventory.expense(c,request.form["op_token"],day,category,core.cents(request.form["total"]),months,request.form["description"].strip(),attachment,g.user["id"])
+            flash("费用已更新")
+        except BaseException:
+            if attachment: (uploads/attachment).unlink(missing_ok=True)
+            raise
+        return redirect(url_for("expenses",month=month))
+
     @app.get("/stock")
     def stock_page():
         require("chef","manager")
@@ -442,14 +489,19 @@ def create_app(config=None):
         if rid:
             r=db().execute("SELECT r.*,i.name,i.unit FROM recipes r JOIN stock_items i ON i.id=r.item WHERE r.item=?",(int(rid),)).fetchone()
             if r: recipe=dict(r,ingredients=json.loads(r["ingredients"]))
-        return page("batch",items=[r for r in inventory.stock(db()) if r["kind"]=="raw"],recipe=recipe)
+        return page("batch",items=[dict(r) for r in db().execute("SELECT * FROM stock_items WHERE kind='raw' ORDER BY quantity DESC,name")],recipe=recipe)
 
     @app.post("/stock/batch")
     def batch_save():
         require("chef","manager")
         with write() as c:
-            inventory.make_batch(c,request.form["op_token"],core.today(),request.form["name"],request.form["unit"],request.form["output"],rows_form(),request.form.get("remember")=="1",g.user["id"])
-        flash("制作完成，原料成本已转为成品库存")
+            recipe_only=request.form.get("action")=="recipe"
+            rows=rows_form(c,True,recipe_only)
+            if recipe_only:
+                inventory.save_recipe(c,request.form["name"],request.form["unit"],request.form["output"],rows,g.user["id"])
+            else:
+                inventory.make_batch(c,request.form["op_token"],core.today(),request.form["name"],request.form["unit"],request.form["output"],rows,request.form.get("remember")=="1",g.user["id"])
+        flash("配方已保存，未扣库存" if recipe_only else "成品已入库")
         return redirect(url_for("stock_page"))
 
     @app.get("/kitchen/use")
@@ -466,7 +518,7 @@ def create_app(config=None):
         totals={}
         for r in db().execute("SELECT items FROM orders WHERE day=? AND slot=? AND state='booked'",(day,slot)):
             for k,v in json.loads(r["items"]).items(): totals[k]=totals.get(k,0)+v["q"]
-        return page("use",day=day,slot=slot,menu=menu,items=inventory.stock(db()),done=done,movements=movements,totals=totals)
+        return page("use",day=day,slot=slot,menu=menu,items=[dict(r) for r in db().execute("SELECT * FROM stock_items WHERE kind='raw' OR quantity>0 ORDER BY quantity DESC,name")],done=done,movements=movements,totals=totals)
 
     @app.post("/kitchen/use")
     def use_save():
@@ -475,7 +527,7 @@ def create_app(config=None):
         if request.form.get("free_checked")!="1": raise ValueError("请确认厨师免费餐用量")
         free={k:core.half_units(request.form.get("free_"+k,"0") or "0") for k in core.CATS if request.form.get("free_"+k,"0") not in ("","0")}
         with write() as c:
-            inventory.finish_meal(c,request.form["op_token"],day,slot,rows_form(),free,request.form.get("reason",""),g.user["id"])
+            inventory.finish_meal(c,request.form["op_token"],day,slot,rows_form(c,True),free,request.form.get("reason",""),g.user["id"])
         flash("本餐已完成，库存和食材费用已同步")
         return redirect(url_for("kitchen",day=day))
 
@@ -505,12 +557,14 @@ def create_app(config=None):
     @app.get("/receipt/<int:rid>")
     def receipt(rid):
         require("chef","manager")
+        if "manager" not in g.user["roles"] and not db().execute("SELECT 1 FROM stock_events WHERE receipt=? AND kind='purchase' AND reversed=0",(rid,)).fetchone(): abort(403)
         r=db().execute("SELECT attachment FROM receipts WHERE id=? AND void=0",(rid,)).fetchone()
         if not r or not r["attachment"]: abort(404)
         return send_from_directory(uploads,r["attachment"])
 
     @app.get("/ledger")
     def ledger():
+        if "chef" in g.user["roles"] and "manager" not in g.user["roles"]: return redirect(url_for("cost_overview"))
         month=core.valid_month(request.args.get("month",core.today()[:7]))
         a,b=core.month_days(month)
         closed=db().execute("SELECT 1 FROM closings WHERE month=?",(month,)).fetchone()
@@ -554,11 +608,14 @@ def create_app(config=None):
         require("chef","manager")
         month=core.valid_month(request.args.get("month",core.today()[:7]))
         result,closed=core.month_result(db(),month)
+        if "manager" not in g.user["roles"]:
+            x=result.get("costs") or {}
+            result={"costs":{k:x[k] for k in ("salary","salary_base","salary_confirmed","salary_state","salary_reason","salary_note") if k in x},"issues":[]}
         return page("costs",month=month,result=result,closed=closed)
 
     @app.get("/api/costs")
     def cost_api():
-        require("chef","manager")
+        require("manager")
         month=core.valid_month(request.args.get("month",core.today()[:7]))
         result,closed=core.month_result(db(),month)
         return {"month":month,"closed":closed,"costs":result["costs"],"issues":result["issues"]}
