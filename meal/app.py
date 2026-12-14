@@ -392,7 +392,7 @@ def create_app(config=None):
         def extra(k,i): return extras[k][i].strip() if extras[k] else ""
         rows=[]; purchases=[]
         for i,(item,q) in enumerate(zip(ids,amounts)):
-            if not item and not q: continue
+            if not item and not q and not any(extra(k,i) for k in ("raw_name","buy_qty","buy_amount")): continue
             if not item or not q: raise ValueError("请完整填写食材及使用数量")
             if item=="__custom__":
                 if not allow_custom: raise ValueError("请从食材中选择")
@@ -452,7 +452,7 @@ def create_app(config=None):
            (SELECT COUNT(*) FROM operating_expenses WHERE receipt=e.receipt) months
            FROM operating_expenses o JOIN stock_events e ON e.receipt=o.receipt JOIN receipts r ON r.id=e.receipt
            WHERE o.month=? ORDER BY e.day DESC,e.id DESC""",(month,))]
-        return page("expenses",month=month,rows=rows,pay_day=min(core.today(),(date.fromisoformat(b)-timedelta(days=1)).isoformat()),closed=bool(db().execute("SELECT 1 FROM closings WHERE month=?",(month,)).fetchone()))
+        return page("expenses",month=month,rows=rows,pay_day=core.today() if month==core.today()[:7] else "",closed=bool(db().execute("SELECT 1 FROM closings WHERE month=?",(month,)).fetchone()))
 
     @app.post("/manage/expenses")
     def expense_save():
@@ -573,7 +573,7 @@ def create_app(config=None):
         if not closed:
             own=next((p for p in core.preview(db(),month)["rows"] if p["person"]==g.user["id"]),None)
         history=db().execute("SELECT month,total,paid FROM bills WHERE person=? ORDER BY month DESC",(g.user["id"],)).fetchall()
-        public=db().execute("SELECT id,day,description,amount,NULL attachment FROM receipts WHERE day>=? AND day<? AND void=0 ORDER BY day DESC",(a,b)).fetchall()
+        public=db().execute("SELECT r.id,r.day,r.description,r.amount,NULL attachment FROM receipts r JOIN stock_events e ON e.receipt=r.id WHERE r.day>=? AND r.day<? AND r.void=0 AND e.kind='purchase' ORDER BY r.day DESC",(a,b)).fetchall()
         result,_=core.month_result(db(),month)
         trace=next((p for p in result["rows"] if p["person"]==g.user["id"]),None)
         return page("ledger",month=month,closed=bool(closed),own=own,history=history,public=public,trace=trace,summary=result.get("costs"),future_orders=result.get("future_orders",0))
