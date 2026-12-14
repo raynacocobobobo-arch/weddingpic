@@ -57,12 +57,13 @@ CREATE TABLE IF NOT EXISTS bills(month TEXT NOT NULL REFERENCES closings(month),
  PRIMARY KEY(month,person));
 CREATE TABLE IF NOT EXISTS feedback(id INTEGER PRIMARY KEY, person TEXT NOT NULL REFERENCES people(id),
  anonymous INTEGER NOT NULL, tags TEXT NOT NULL,body TEXT NOT NULL,created TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS closing_history(id INTEGER PRIMARY KEY,month TEXT NOT NULL,payload TEXT NOT NULL,actor TEXT NOT NULL,reason TEXT NOT NULL,created TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,actor TEXT NOT NULL,action TEXT NOT NULL,
  detail TEXT NOT NULL,created TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS order_day ON orders(day,slot,state);
 CREATE INDEX IF NOT EXISTS cost_day ON costs(day,slot,category);
 """
-DEFAULTS = {"lunch_cutoff":"10:00","dinner_cutoff":"15:00","salary_cents":"400000",
+DEFAULTS = {"lunch_cutoff":"10:00","dinner_cutoff":"15:00","salary_cents":"0",
             "rice_cents":"200","bun_cents":"50","bread_cents":"100","go_live":""}
 
 def now():
@@ -168,9 +169,8 @@ def save_menu(db,day,slot,items,closed,save_common,actor):
         for order in booked:
             if set(json.loads(order["items"]))-set(cleaned):
                 raise ValueError("已有员工订购该类别，不能删除")
-        # Prevent silent menu changes once any employee has ordered.
-        if old and old["items"]!=cleaned:
-            raise ValueError("已有订餐，暂不允许直接换菜；请先通知员工并处理订单")
+        # Existing order quantities and original dish labels remain snapshots.
+        # Same-category name changes are allowed before cutoff; show a notice to booked employees.
     if not cleaned and not closed: raise ValueError("请至少填写一道菜，或设置停餐")
     db.execute("""INSERT INTO menus VALUES(?,?,?,?,?)
         ON CONFLICT(day,slot) DO UPDATE SET items=excluded.items,closed=excluded.closed,
@@ -182,10 +182,11 @@ def save_menu(db,day,slot,items,closed,save_common,actor):
     record(db,actor,"menu.save",day+" "+slot)
 
 def publish_week(db,start,actor):
-    check_open(db,start)
+    valid_day(start)
     end=(date.fromisoformat(start)+timedelta(days=7)).isoformat()
     rs=db.execute("SELECT * FROM menus WHERE day>=? AND day<? AND day>=?",(start,end,today())).fetchall()
-    ready=[r for r in rs if now()<cutoff(db,r["day"],r["slot"])]
+    live=setting(db,"go_live")
+    ready=[r for r in rs if (not live or r["day"]>=live) and now()<cutoff(db,r["day"],r["slot"])]
     if not ready: raise ValueError("本周尚无可发布菜单")
     for r in ready:
         check_open(db,r["day"])
@@ -272,7 +273,9 @@ def preview(db,month):
                 pools.setdefault((o["day"],o["slot"],k),[]).append((p,detail))
     cost_map={}
     salary=db.execute("SELECT value FROM settings WHERE key=?",("salary:"+month,)).fetchone()
-    common=int(salary[0] if salary else setting(db,"salary_cents"))
+    common=int(salary[0] if salary else 0)
+    if salary is None:
+        issues.append("请管理人员确认本月厨师工资（可为0）")
     # Salary is explicit monthly setting; other common costs are actual booked costs.
     if common<0: raise ValueError("工资参数错误")
     for c in db.execute("SELECT * FROM costs WHERE day>=? AND day<? AND void=0",(a,b)):
@@ -292,6 +295,7 @@ def preview(db,month):
         if unallocated: issues.append("有成本但无人分摊："+key[0]+" "+SLOTS[key[1]]+" "+CATS[key[2]][0])
         for p,d in entries:
             d["amount"]=values.get(p["person"],0)
+            d["pending_cost"]=key not in cost_map
             p["food"]+=d["amount"]
     values,left=allocate(common,{k:p["units"] for k,p in rows.items()})
     if left: issues.append("公共成本无人分摊："+money(left)+" 元")
@@ -324,3 +328,18 @@ def mark_paid(db,month,person,actor,paid):
     db.execute("UPDATE bills SET paid=?,paid_by=?,paid_at=? WHERE month=? AND person=?",
                (int(paid),actor,stamp(),month,person))
     record(db,actor,"bill.paid" if paid else "bill.undo",month+" "+person)
+
+
+def reopen_month(db,month,actor,reason):
+    valid_month(month)
+    r=db.execute("SELECT * FROM closings WHERE month=?",(month,)).fetchone()
+    if not r: raise ValueError("该月尚未结算")
+    if db.execute("SELECT 1 FROM bills WHERE month=? AND paid=1",(month,)).fetchone():
+        raise ValueError("已存在收款，不能直接撤销月结")
+    reason=reason.strip()
+    if not reason or len(reason)>200: raise ValueError("请说明撤销原因")
+    db.execute("INSERT INTO closing_history(month,payload,actor,reason,created) VALUES(?,?,?,?,?)",
+               (month,r["payload"],actor,reason,stamp()))
+    db.execute("DELETE FROM bills WHERE month=?",(month,))
+    db.execute("DELETE FROM closings WHERE month=?",(month,))
+    record(db,actor,"month.reopen",month+" "+reason)
