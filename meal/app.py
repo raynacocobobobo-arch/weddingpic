@@ -157,7 +157,7 @@ def create_app(config=None):
     @app.get("/health")
     def health():
         db().execute("SELECT 1")
-        return {"ok":True,"version":"2.5.0-dev"}
+        return {"ok":True,"version":"2.6.0-dev"}
 
     @app.get("/demo/<role>")
     def demo_login(role):
@@ -191,7 +191,8 @@ def create_app(config=None):
             amounts={k:selected.get(k, 0 if defaults else (2 if k in ("meat","veg","rice","noodle","special","soup","bun") else 0)) for k in menu["items"]}
             if not any(amounts.values()) and amounts:
                 k=next(iter(amounts)); amounts[k]=2
-            result.append({"slot":slot,"menu":menu,"order":order,"amounts":amounts,
+            done=bool(db().execute("SELECT 1 FROM meal_actual WHERE day=? AND slot=?",(day,slot)).fetchone())
+            result.append({"slot":slot,"menu":menu,"order":order,"amounts":amounts,"done":done,
                            "late":core.now()>=core.cutoff(db(),day,slot),
                            "cutoff":core.setting(db(),slot+"_cutoff"),
                            "changed":bool(order and any(menu["items"].get(k)!=v["name"] for k,v in order["items"].items()))})
@@ -209,7 +210,15 @@ def create_app(config=None):
         person=g.user["id"]
         result=core.preview(db(),core.today()[:7])
         own=next((p for p in result["rows"] if p["person"]==person),None)
-        return page("employee",day=day,meals=order_view(day,person),own=own,
+        meals=order_view(day,person)
+        active=request.args.get("slot")
+        if active not in core.SLOTS: active="dinner" if day==core.today() and (meals[0].get("done") or core.now()>=core.cutoff(db(),day,"lunch")) else "lunch"
+        last=db().execute("SELECT payload FROM closings WHERE month<? ORDER BY month DESC LIMIT 1",(core.today()[:7],)).fetchone()
+        reference=None
+        if last:
+            historic=json.loads(last[0]); count=sum(p.get("meals",0) for p in historic.get("rows",[]))
+            if count: reference=round(historic["total"]/count)
+        return page("employee",day=day,meals=meals,own=own,active=active,reference=reference,
                     tomorrow=(date.fromisoformat(core.today())+timedelta(days=1)).isoformat())
 
     @app.post("/order")
@@ -227,7 +236,7 @@ def create_app(config=None):
                 amounts={k:core.half_units(request.form.get("q_"+k,"0")) for k in menu["items"]}
                 state=core.order(c,g.user["id"],day,slot,amounts,request.form.get("takeaway")=="1",g.user["id"])
                 flash("已订餐" if state=="booked" else "已提交补餐申请")
-        return redirect(url_for("employee",day=day))
+        return redirect(url_for("employee",day=day,slot=slot))
 
     def calendar(center,staff=False):
         # Previous/current/next week; only one selected date expanded.
@@ -243,6 +252,9 @@ def create_app(config=None):
                 elif m["closed"]: status="closed"
                 elif m["published"]: status="published"
                 else: status="draft"
+                if not staff and status=="published":
+                    order=db().execute("SELECT state FROM orders WHERE person=? AND day=? AND slot=?",(g.user["id"],d,s)).fetchone()
+                    if order and order["state"] in ("booked","pending"): status=order["state"]
                 statuses.append(status)
             cells.append({"day":d,"statuses":statuses,"today":d==core.today()})
         return days,cells
@@ -272,9 +284,12 @@ def create_app(config=None):
                 if r["state"]!="booked": continue
                 for k,item in r["items"].items(): totals[k]=totals.get(k,0)+item["q"]
             data[s]={"menu":core.get_menu(db(),day,s),"orders":orders,"totals":totals,
-                     "count":sum(r["state"]=="booked" for r in orders),
+                     "count":sum(r["state"]=="booked" for r in orders),"pending":sum(r["state"]=="pending" for r in orders),
                      "takeaway":sum(r["state"]=="booked" and r["takeaway"] for r in orders)}
-        return page("kitchen",day=day,data=data,actual={r["slot"]:dict(r) for r in db().execute("SELECT * FROM meal_actual WHERE day=?",(day,))},stock=inventory.stock(db()),daily=inventory.daily(db(),day))
+        actual={r["slot"]:dict(r) for r in db().execute("SELECT * FROM meal_actual WHERE day=?",(day,))}
+        active=request.args.get("slot")
+        if active not in core.SLOTS: active="dinner" if "lunch" in actual or (day==core.today() and core.now()>=core.cutoff(db(),day,"dinner")) else "lunch"
+        return page("kitchen",day=day,data=data,actual=actual,active=active,stock=inventory.stock(db()),daily=inventory.daily(db(),day),locked=bool(db().execute("SELECT 1 FROM closings WHERE month=?",(day[:7],)).fetchone()))
 
     @app.post("/kitchen/review")
     def review():
@@ -284,13 +299,18 @@ def create_app(config=None):
             r=c.execute("SELECT * FROM orders WHERE id=?",(oid,)).fetchone()
             if not r: raise ValueError("订单不存在")
             action=request.form.get("action")
+            if r["day"]<core.today() and "manager" not in g.user["roles"]: abort(403,"历史订单由财务处理")
             if action=="cancel":
                 core.cancel(c,r["person"],r["day"],r["slot"],g.user["id"],staff=True)
+            elif action=="correct":
+                if r["day"]!=core.today() and "manager" not in g.user["roles"]: abort(403,"历史餐量由财务更正")
+                menu=core.get_menu(c,r["day"],r["slot"])
+                core.correct_order(c,oid,{k:core.half_units(request.form.get("q_"+k,"0")) for k in menu["items"]},request.form.get("reason",""),g.user["id"])
             elif action in ("approve","reject"):
                 core.approve(c,oid,g.user["id"],action=="approve")
             else: raise ValueError("操作错误")
         flash("已处理")
-        return redirect(url_for("kitchen",day=r["day"]))
+        return redirect(url_for("kitchen",day=r["day"],slot=r["slot"]))
 
     @app.get("/kitchen/menus")
     def edit_menus():
@@ -424,7 +444,7 @@ def create_app(config=None):
                 attachment=save_attachment()
                 action=request.form.get("action","purchase")
                 token=request.form["op_token"]
-                total=core.cents(request.form["total"])
+                total=core.cents(request.form.get("total") or "0")
                 if action=="expense": abort(403,"运营费用请在财务端登记")
                 elif action=="purchase":
                     names=request.form.getlist("name"); us=request.form.getlist("unit"); qs=request.form.getlist("qty"); amounts=request.form.getlist("amount"); customs=request.form.getlist("custom_name")
@@ -435,6 +455,7 @@ def create_app(config=None):
                     for n,u,q,v in zip(names,us,qs,amounts):
                         if not n.strip() and not q and not v: continue
                         lines.append(dict(name=n.strip(),unit=u,qty=q,amount=core.cents(v)))
+                    if not request.form.get("total","").strip(): total=sum(x["amount"] for x in lines)
                     inventory.purchase(c,token,core.today(),lines,total,attachment,g.user["id"])
                 else: raise ValueError("无效采购操作")
             flash("已保存，库存及财务流水同步更新")
@@ -504,6 +525,24 @@ def create_app(config=None):
         flash("配方已保存，未扣库存" if recipe_only else "成品已入库")
         return redirect(url_for("stock_page"))
 
+    @app.post("/stock/recipe/delete")
+    def recipe_delete():
+        require("chef","manager")
+        with write() as c:
+            rid=int(request.form["item"])
+            c.execute("DELETE FROM recipes WHERE item=?",(rid,))
+            core.record(c,g.user["id"],"recipe.delete",rid)
+        flash("已移除配方，不影响库存和历史账目")
+        return redirect(url_for("stock_page"))
+
+    @app.post("/manage/meal/reopen")
+    def meal_reopen():
+        require("manager")
+        day=core.valid_day(request.form["day"]);slot=request.form["slot"]
+        with write() as c: inventory.reopen_meal(c,day,slot,request.form["op_token"],request.form["reason"],g.user["id"])
+        flash("已撤回餐次，重新核算后才能月结")
+        return redirect(url_for("kitchen",day=day,slot=slot))
+
     @app.get("/kitchen/use")
     def use_page():
         require("chef","manager")
@@ -518,7 +557,22 @@ def create_app(config=None):
         totals={}
         for r in db().execute("SELECT items FROM orders WHERE day=? AND slot=? AND state='booked'",(day,slot)):
             for k,v in json.loads(r["items"]).items(): totals[k]=totals.get(k,0)+v["q"]
-        return page("use",day=day,slot=slot,menu=menu,items=[dict(r) for r in db().execute("SELECT * FROM stock_items WHERE kind='raw' OR quantity>0 ORDER BY quantity DESC,name")],done=done,movements=movements,totals=totals)
+        if day>core.today(): raise ValueError("未来餐次不能核算")
+        historical=day<core.today()
+        if historical and not done and "manager" not in g.user["roles"]: abort(403,"历史餐次由财务补录")
+        if not done and db().execute("SELECT 1 FROM closings WHERE month=?",(day[:7],)).fetchone(): raise ValueError("月份已结算")
+        items=[dict(r) for r in db().execute("SELECT * FROM stock_items WHERE kind='raw' OR quantity>0 OR id IN (SELECT item FROM stock_moves) ORDER BY quantity DESC,name")]
+        if historical and not done:
+            hist={r["item"]:r["q"] for r in db().execute("SELECT m.item,SUM(m.dq) q FROM stock_moves m JOIN stock_events e ON e.id=m.event WHERE e.day<=? GROUP BY m.item",(day,))}
+            for r in items: r["quantity"]=hist.get(r["id"],0)
+        suggestions=[]
+        for k,name in menu["items"].items():
+            previous=db().execute("""SELECT a.event FROM meal_actual a JOIN menus m ON m.day=a.day AND m.slot=a.slot
+                WHERE a.day<? AND json_extract(m.items,?)=? ORDER BY a.day DESC,a.event DESC LIMIT 1""",(day,'$.'+k,name)).fetchone()
+            if previous:
+                for r in db().execute("SELECT item,-SUM(dq) q FROM stock_moves WHERE event=? AND category=? GROUP BY item",(previous["event"],k)):
+                    suggestions.append(dict(item=r["item"],category=k,qty=inventory.show_qty(r["q"])))
+        return page("use",day=day,slot=slot,menu=menu,items=items,done=done,movements=movements,totals=totals,historical=historical,suggestions=suggestions,locked=bool(db().execute("SELECT 1 FROM closings WHERE month=?",(day[:7],)).fetchone()))
 
     @app.post("/kitchen/use")
     def use_save():
@@ -526,10 +580,13 @@ def create_app(config=None):
         day=core.valid_day(request.form["day"]);slot=request.form["slot"]
         if request.form.get("free_checked")!="1": raise ValueError("请确认厨师免费餐用量")
         free={k:core.half_units(request.form.get("free_"+k,"0") or "0") for k in core.CATS if request.form.get("free_"+k,"0") not in ("","0")}
+        historical=day<core.today()
+        if historical and "manager" not in g.user["roles"]: abort(403,"历史餐次由财务补录")
+        if historical and any(request.form.getlist("buy_qty")): raise ValueError("历史补录不能使用今天的采购，请核对历史库存")
         with write() as c:
-            inventory.finish_meal(c,request.form["op_token"],day,slot,rows_form(c,True),free,request.form.get("reason",""),g.user["id"])
+            inventory.finish_meal(c,request.form["op_token"],day,slot,rows_form(c,True),free,request.form.get("reason",""),g.user["id"],historical=historical)
         flash("本餐已完成，库存和食材费用已同步")
-        return redirect(url_for("kitchen",day=day))
+        return redirect(url_for("kitchen",day=day,slot=slot))
 
     @app.post("/stock/discard")
     def stock_discard():
@@ -657,7 +714,7 @@ def create_app(config=None):
         return page("manage",month=month,closed=closed,result=result,bills=bills,
                     received=sum(r["total"] for r in bills.values() if r["paid"]),
                     any_paid=any(r["paid"] for r in bills.values()),
-                    daily=inventory.daily(db(),core.today()),config={**{k:core.setting(db(),k) for k in core.DEFAULTS},"salary_cents": core.setting(db(),"salary_cents")})
+                    daily=inventory.daily(db(),core.today()),current_stock=sum(r["value"] for r in inventory.stock(db())),config={**{k:core.setting(db(),k) for k in core.DEFAULTS},"salary_cents": core.salary_base(db(),month)})
 
     @app.post("/manage/close")
     def close_month():
@@ -686,6 +743,18 @@ def create_app(config=None):
         flash("收款状态已更新")
         return redirect(url_for("manage",month=month))
 
+    @app.post("/manage/paid-batch")
+    def paid_batch():
+        require("manager")
+        month=core.valid_month(request.form["month"])
+        people=set(request.form.getlist("person"))
+        if not people or g.user["id"] in people or request.form.get("confirm")!="1": raise ValueError("请选择已实际到账的他人账单并确认")
+        with write() as c:
+            for person in sorted(people):
+                core.mark_paid(c,month,person,g.user["id"],True,"批量核对到账")
+        flash("已确认所选账单到账")
+        return redirect(url_for("manage",month=month))
+
     @app.post("/manage/settings")
     def settings():
         require("manager")
@@ -697,7 +766,8 @@ def create_app(config=None):
                 if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d",v): raise ValueError("时间格式错误")
                 c.execute("UPDATE settings SET value=? WHERE key=?",(v,k))
             if request.form.get("salary_base"):
-                c.execute("UPDATE settings SET value=? WHERE key='salary_cents'",(str(core.cents(request.form["salary_base"])),))
+                if c.execute("SELECT 1 FROM settings WHERE key=?",("salary:"+month,)).fetchone(): raise ValueError("该月工资已核定，调整请使用工资页面")
+                c.execute("INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",("salary_base:"+month,str(core.cents(request.form["salary_base"]))))
             core.record(c,g.user["id"],"settings.update",month)
         flash("设置已保存")
         return redirect(url_for("manage",month=month))
