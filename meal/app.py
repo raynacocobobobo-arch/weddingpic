@@ -489,7 +489,7 @@ def create_app(config=None):
         if rid:
             r=db().execute("SELECT r.*,i.name,i.unit FROM recipes r JOIN stock_items i ON i.id=r.item WHERE r.item=?",(int(rid),)).fetchone()
             if r: recipe=dict(r,ingredients=json.loads(r["ingredients"]))
-        return page("batch",items=[dict(r) for r in db().execute("SELECT * FROM stock_items WHERE kind='raw' ORDER BY quantity DESC,name")],recipe=recipe)
+        return page("batch",items=[dict(r) for r in db().execute("SELECT * FROM stock_items WHERE kind='raw' ORDER BY quantity DESC,name")],recipe=recipe,recipes=[dict(r) for r in db().execute("SELECT r.item,i.name FROM recipes r JOIN stock_items i ON i.id=r.item ORDER BY i.name")])
 
     @app.post("/stock/batch")
     def batch_save():
