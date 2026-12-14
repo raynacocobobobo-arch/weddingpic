@@ -182,7 +182,8 @@ def create_app(config=None):
                 k=next(iter(amounts)); amounts[k]=2
             result.append({"slot":slot,"menu":menu,"order":order,"amounts":amounts,
                            "late":core.now()>=core.cutoff(db(),day,slot),
-                           "cutoff":core.setting(db(),slot+"_cutoff")})
+                           "cutoff":core.setting(db(),slot+"_cutoff"),
+                           "changed":bool(order and any(menu["items"].get(k)!=v["name"] for k,v in order["items"].items()))})
         return result
 
     @app.get("/")
@@ -280,6 +281,25 @@ def create_app(config=None):
             if action=="publish":
                 core.publish_week(c,start,g.user["id"])
                 flash("本周已发布的菜单对员工可见")
+            elif action=="copy_week":
+                count=0
+                for i in range(7):
+                    target=(date.fromisoformat(start)+timedelta(days=i)).isoformat()
+                    if target<core.today() or (core.setting(c,"go_live") and target<core.setting(c,"go_live")): continue
+                    for meal in core.SLOTS:
+                        if core.now()>=core.cutoff(c,target,meal) or core.get_menu(c,target,meal): continue
+                        source=(date.fromisoformat(target)-timedelta(days=7)).isoformat()
+                        old=core.get_menu(c,source,meal)
+                        if old:
+                            core.save_menu(c,target,meal,old["items"],old["closed"],False,g.user["id"])
+                            count+=1
+                flash("已复制上周菜单 "+str(count)+" 餐，仅填充空白餐次")
+            elif action=="remove_common":
+                k=request.form.get("category","")
+                if k not in core.CATS: raise ValueError("分类错误")
+                c.execute("DELETE FROM dishes WHERE category=? AND name=?",(k,request.form.get("dish","")))
+                core.record(c,g.user["id"],"dish.remove",k)
+                flash("已从常用菜品移除，不影响既有菜单")
             elif action=="copy":
                 source=(date.fromisoformat(day)-timedelta(days=7)).isoformat()
                 old=core.get_menu(c,source,slot)
@@ -292,14 +312,14 @@ def create_app(config=None):
                 flash("菜单已保存")
         return redirect(url_for("edit_menus",week=start,day=day,slot=slot))
 
-    def cost_input():
-        day=core.valid_day(request.form["cost_day"])
-        category=request.form["category"]
-        slot=request.form.get("slot","lunch")
+    def cost_input(prefix=""):
+        day=core.valid_day(request.form[prefix+"cost_day"])
+        category=request.form[prefix+"category"]
+        slot=request.form.get(prefix+"slot","lunch")
         if category in ("common","record"): slot="monthly"
         elif category not in core.CATS or core.CATS[category][2] is not None or slot not in core.SLOTS:
             raise ValueError("费用类别错误")
-        return day,slot,category,core.cents(request.form["cost_amount"])
+        return day,slot,category,core.cents(request.form[prefix+"cost_amount"])
 
     def save_attachment():
         f=request.files.get("attachment")
@@ -357,6 +377,7 @@ def create_app(config=None):
                     core.check_open(c,day)
                     if amount<0: raise ValueError("金额错误")
                     note=request.form.get("note","").strip()[:200]
+                    extras=[]
                     if action not in ("allocate","zero","new"): raise ValueError("无效采购操作")
                     if action=="allocate":
                         rid=int(request.form["receipt"])
@@ -374,12 +395,21 @@ def create_app(config=None):
                         description=request.form.get("description","").strip()
                         if not description or len(description)>200 or total<=0 or amount>total:
                             raise ValueError("采购金额或内容错误")
+                        for prefix in ("extra1_","extra2_"):
+                            if request.form.get(prefix+"cost_amount","").strip():
+                                ed,es,ec,ea=cost_input(prefix)
+                                core.check_open(c,ed)
+                                if ea<=0: raise ValueError("附加明细必须大于0")
+                                extras.append((ed,es,ec,ea,request.form.get(prefix+"note","").strip()[:200]))
+                        if amount+sum(x[3] for x in extras)>total: raise ValueError("各项分配金额超过小票总额")
                         attachment=save_attachment()
                         rid=c.execute("INSERT INTO receipts(day,amount,description,attachment,actor,created) VALUES(?,?,?,?,?,?)",
                                   (purchase_day,total,description,attachment,g.user["id"],core.stamp())).lastrowid
                     if amount or action=="zero":
                         c.execute("INSERT INTO costs(receipt,day,slot,category,amount,note) VALUES(?,?,?,?,?,?)",
                                   (rid,day,slot,category,amount,note))
+                    for ed,es,ec,ea,en in extras:
+                        c.execute("INSERT INTO costs(receipt,day,slot,category,amount,note) VALUES(?,?,?,?,?,?)",(rid,ed,es,ec,ea,en))
                     core.record(c,g.user["id"],"purchase."+action,rid)
             flash("已保存")
         except BaseException:
@@ -440,6 +470,7 @@ def create_app(config=None):
         bills={r["person"]:dict(r) for r in db().execute("SELECT * FROM bills WHERE month=?",(month,))}
         return page("manage",month=month,closed=bool(row),result=result,bills=bills,
                     received=sum(r["total"] for r in bills.values() if r["paid"]),
+                    any_paid=any(r["paid"] for r in bills.values()),
                     config={**{k:core.setting(db(),k) for k in core.DEFAULTS},"salary_cents": (db().execute("SELECT value FROM settings WHERE key=?",("salary:"+month,)).fetchone() or [core.setting(db(),"salary_cents")])[0]})
 
     @app.post("/manage/close")
@@ -449,6 +480,15 @@ def create_app(config=None):
         if request.form.get("confirm")!="1": raise ValueError("请确认锁定账单")
         with write() as c: core.close_month(c,month,g.user["id"])
         flash("账单已发布并锁定")
+        return redirect(url_for("manage",month=month))
+
+    @app.post("/manage/reopen")
+    def reopen():
+        require("manager")
+        month=core.valid_month(request.form["month"])
+        if request.form.get("confirm")!="1": raise ValueError("请确认撤销月结")
+        with write() as c: core.reopen_month(c,month,g.user["id"],request.form.get("reason",""))
+        flash("已撤销未收款账单，旧快照已归档")
         return redirect(url_for("manage",month=month))
 
     @app.post("/manage/paid")
