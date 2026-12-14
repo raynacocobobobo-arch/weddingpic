@@ -470,6 +470,7 @@ def create_app(config=None):
     def use_save():
         require("chef","manager")
         day=core.valid_day(request.form["day"]);slot=request.form["slot"]
+        if request.form.get("free_checked")!="1": raise ValueError("请确认厨师免费餐用量")
         free={k:core.half_units(request.form.get("free_"+k,"0") or "0") for k in core.CATS if request.form.get("free_"+k,"0") not in ("","0")}
         with write() as c:
             inventory.finish_meal(c,request.form["op_token"],day,slot,rows_form(),free,request.form.get("reason",""),g.user["id"])
@@ -614,7 +615,7 @@ def create_app(config=None):
         return page("manage",month=month,closed=closed,result=result,bills=bills,
                     received=sum(r["total"] for r in bills.values() if r["paid"]),
                     any_paid=any(r["paid"] for r in bills.values()),
-                    daily=inventory.daily(db(),core.today()),config={**{k:core.setting(db(),k) for k in core.DEFAULTS},"salary_cents": (db().execute("SELECT value FROM settings WHERE key=?",("salary:"+month,)).fetchone() or [core.setting(db(),"salary_cents")])[0]})
+                    daily=inventory.daily(db(),core.today()),config={**{k:core.setting(db(),k) for k in core.DEFAULTS},"salary_cents": core.setting(db(),"salary_cents")})
 
     @app.post("/manage/close")
     def close_month():
