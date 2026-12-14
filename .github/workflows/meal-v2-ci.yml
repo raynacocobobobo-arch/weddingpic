@@ -34,3 +34,16 @@ jobs:
           for n in $(seq 1 30); do curl -fsS http://127.0.0.1:18087/health && break; sleep 1; done
           curl -fsS http://127.0.0.1:18087/health
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18087/)" = 401
+
+      - name: Install Chromium browser test dependencies
+        run: |
+          pip install playwright
+          python -m playwright install chromium
+      - name: Mobile browser regression
+        run: python tests/mobile_check.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: meal-mobile-screenshots
+          path: meal/mobile-screens/
+          if-no-files-found: ignore
