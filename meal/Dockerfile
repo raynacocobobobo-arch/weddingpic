@@ -6,4 +6,4 @@ RUN pip install --no-cache-dir -r requirements.txt && groupadd -g 10001 meal && 
 COPY --chown=meal:meal . .
 USER meal
 EXPOSE 8087
-CMD ["gunicorn","--bind","0.0.0.0:8087","--workers","2","--threads","2","--timeout","45","--access-logfile","-","--error-logfile","-","app:create_app()"]
+CMD ["gunicorn","--bind","0.0.0.0:8087","--preload","--workers","2","--threads","2","--timeout","45","--access-logfile","-","--error-logfile","-","app:create_app()"]
