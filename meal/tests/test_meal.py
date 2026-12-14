@@ -216,7 +216,9 @@ class WebTests(unittest.TestCase):
         with patch("core.now",return_value=clock(hour="12:00")):
             self.role("chef")
             self.assertEqual(self.client.get("/kitchen/use?day=2030-01-07&slot=lunch").status_code,200)
-            self.assertEqual(self.post("/kitchen/use",{"day":"2030-01-07","slot":"lunch","op_token":"meal","item":["1","2"],"qty":["1","1"],"category":["meat","rice"],"free_checked":"1"}).status_code,200)
+            with core.connect(Path(self.tmp.name)/"meal.db") as conn:
+                ids=[str(conn.execute("SELECT id FROM stock_items WHERE name=?",(n,)).fetchone()[0]) for n in ("鸡腿","大米")]
+            self.assertEqual(self.post("/kitchen/use",{"day":"2030-01-07","slot":"lunch","op_token":"meal","item":ids,"qty":["1","1"],"category":["meat","rice"],"free_checked":"1"}).status_code,200)
             self.role("employee")
             ledger=self.client.get("/ledger").get_data(as_text=True)
             self.assertIn("酱香鸡腿",ledger)
@@ -228,6 +230,48 @@ class WebTests(unittest.TestCase):
             self.assertEqual(self.post("/manage/close",{"month":"2030-01","confirm":"1"}).status_code,200)
             self.role("employee")
             self.assertIn("4011.00",self.client.get("/ledger?month=2030-01").get_data(as_text=True))
+
+    def test_chef_recipe_and_finance_boundary(self):
+        with patch("core.now",return_value=clock()):
+            self.role("chef")
+            purchases=self.client.get("/purchases").get_data(as_text=True)
+            self.assertNotIn("设备维修",purchases)
+            self.assertNotIn("运营费用",purchases)
+            self.assertEqual(self.client.get("/manage/expenses").status_code,403)
+            self.assertEqual(self.client.get("/api/costs").status_code,403)
+            self.assertEqual(self.post("/purchases",{"action":"expense","op_token":"bad","total":"10"}).status_code,403)
+            salary=self.client.get("/costs").get_data(as_text=True)
+            self.assertNotIn("待核对事项",salary)
+            self.assertNotIn("当月费用核算",salary)
+            self.assertNotIn("财务尚未核定工资",salary)
+            batch=self.client.get("/stock/batch").get_data(as_text=True)
+            self.assertIn("面粉",batch)
+            self.assertIn("自定义食材",batch)
+            with core.connect(Path(self.tmp.name)/"meal.db") as conn:
+                ids={n:str(conn.execute("SELECT id FROM stock_items WHERE name=?",(n,)).fetchone()[0]) for n in ("猪肉","面粉")}
+            recipe={"op_token":"recipe","name":"猪肉玉米包","unit":"个","output":"20","item":[ids["猪肉"],ids["面粉"],"__custom__"],"qty":["2","3","1"],"raw_name":["","","玉米面"],"raw_unit":["斤","斤","斤"],"buy_qty":["","",""],"buy_amount":["","",""],"action":"recipe"}
+            self.assertEqual(self.post("/stock/batch",recipe).status_code,200)
+            with core.connect(Path(self.tmp.name)/"meal.db") as conn:
+                rid=conn.execute("SELECT id FROM stock_items WHERE name='猪肉玉米包'").fetchone()[0]
+                corn=str(conn.execute("SELECT id FROM stock_items WHERE name='玉米面'").fetchone()[0])
+                self.assertEqual(conn.execute("SELECT SUM(quantity) FROM stock_items").fetchone()[0],0)
+            self.assertIn("玉米面",self.client.get("/stock/batch?recipe="+str(rid)).get_data(as_text=True))
+            actual=dict(recipe,op_token="produce",action="produce",item=[ids["猪肉"],ids["面粉"],corn],buy_qty=["4","5","2"],buy_amount=["60","15","8"],remember="1")
+            self.assertEqual(self.post("/stock/batch",actual).status_code,200)
+            with core.connect(Path(self.tmp.name)/"meal.db") as conn:
+                self.assertEqual(conn.execute("SELECT quantity,value FROM stock_items WHERE id=?",(rid,)).fetchone()[:],(20000,4300))
+                self.assertEqual(conn.execute("SELECT SUM(value) FROM stock_items").fetchone()[0],8300)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM receipts").fetchone()[0],1)
+            self.assertEqual(self.post("/stock/batch",actual).status_code,400)
+            self.role("manager")
+            self.assertEqual(self.client.get("/manage/expenses").status_code,200)
+            self.assertEqual(self.post("/manage/expenses",{"month":"2030-01","pay_day":"2030-01-02","op_token":"gas","expense_category":"gas","description":"燃气","total":"100.01","months":"2"}).status_code,200)
+            with core.connect(Path(self.tmp.name)/"meal.db") as conn:
+                ev=conn.execute("SELECT id,receipt FROM stock_events WHERE token='gas'").fetchone()
+                self.assertEqual(conn.execute("SELECT SUM(amount) FROM operating_expenses WHERE receipt=?",(ev["receipt"],)).fetchone()[0],10001)
+            self.assertEqual(self.post("/manage/expenses",{"month":"2030-01","action":"void","event":ev["id"],"reason":"重复录入"}).status_code,200)
+            self.role("chef")
+            self.assertEqual(self.client.get("/receipt/"+str(ev["receipt"])).status_code,403)
 
     def test_production_identity(self):
         app=create_app({"TESTING":True,"DEMO":False,"DATA_DIR":self.tmp.name,"SECRET_KEY":"x"*32,"GATEWAY_KEY":"y"*32})
