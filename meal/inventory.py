@@ -1,4 +1,4 @@
-"""V2.3 quantity ledger and capped, cost-price billing. All money is integer cents.
+"""V2.4 quantity ledger and full-cost billing. All money is integer cents.
 Mutations must be called in a BEGIN IMMEDIATE transaction.
 """
 from decimal import Decimal, InvalidOperation
@@ -29,14 +29,12 @@ CREATE TABLE IF NOT EXISTS recipes(item INTEGER PRIMARY KEY REFERENCES stock_ite
 CREATE TABLE IF NOT EXISTS meal_actual(
  day TEXT NOT NULL, slot TEXT NOT NULL, event INTEGER NOT NULL REFERENCES stock_events(id),
  free_qty TEXT NOT NULL, reason TEXT NOT NULL, PRIMARY KEY(day,slot));
-CREATE TABLE IF NOT EXISTS meal_policies(month TEXT PRIMARY KEY, public_cap INTEGER NOT NULL, caps TEXT NOT NULL, actor TEXT NOT NULL, created TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS operating_expenses(id INTEGER PRIMARY KEY, receipt INTEGER NOT NULL REFERENCES receipts(id), month TEXT NOT NULL, category TEXT NOT NULL, amount INTEGER NOT NULL CHECK(amount>=0));
 CREATE INDEX IF NOT EXISTS stock_events_day ON stock_events(day,id);
 CREATE INDEX IF NOT EXISTS stock_moves_event ON stock_moves(event);
 """
 UNITS={"斤":"斤","公斤":"斤","克":"斤","个":"个","袋":"袋","瓶":"瓶","桶":"桶","角":"角","碗":"碗","份":"份"}
 FACTORS={"斤":Decimal(1),"公斤":Decimal(2),"克":Decimal("0.002")}
-SUGGESTED={"meat":1200,"veg":500,"rice":200,"bun":50,"bread":100,"bao":200,"dumpling":150,"noodle":1200,"special":2000,"soup":300,"other":1000}
 OPERATING={"condiment":"油盐调料","gas":"燃气","equipment":"设备维修","other":"其他公共费用"}
 
 def initialize(db):
@@ -156,30 +154,12 @@ def make_batch(db,token,day,name,unit,output,ingredients,remember,actor):
         db.execute("INSERT INTO recipes VALUES(?,?,?) ON CONFLICT(item) DO UPDATE SET ingredients=excluded.ingredients,output=excluded.output",(item,core.dump(ingredients),out))
     core.record(db,actor,"stock.batch",ev)
 
-def policy(db,month):
-    core.valid_month(month)
-    r=db.execute("SELECT * FROM meal_policies WHERE month=?",(month,)).fetchone()
-    return dict(r,caps=json.loads(r["caps"])) if r else None
-
-def set_policy(db,month,public_cap,caps,actor):
-    core.valid_month(month)
-    live=core.setting(db,"go_live")
-    core.check_open(db,live if live.startswith(month) else month+"-01")
-    if month<core.today()[:7]: raise ValueError("只能设置本月或未来月份收费规则")
-    if set(caps)!=set(core.CATS) or any(type(v)!=int or v<0 or v>1000000 for v in [public_cap,*caps.values()]): raise ValueError("收费上限不完整")
-    old=policy(db,month)
-    if db.execute("SELECT 1 FROM orders WHERE substr(day,1,7)=? LIMIT 1",(month,)).fetchone() or db.execute("SELECT 1 FROM menus WHERE substr(day,1,7)=? AND published=1 LIMIT 1",(month,)).fetchone():
-        raise ValueError("本月已有公开菜单或订餐，收费上限不能再修改")
-    db.execute("INSERT INTO meal_policies VALUES(?,?,?,?,?) ON CONFLICT(month) DO UPDATE SET public_cap=excluded.public_cap,caps=excluded.caps,actor=excluded.actor,created=excluded.created",(month,public_cap,core.dump(caps),actor,core.stamp()))
-    core.record(db,actor,"policy.publish",month)
-
 def finish_meal(db,token,day,slot,lines,free,reason,actor):
     if slot not in core.SLOTS or core.now()<core.cutoff(db,day,slot): raise ValueError("订餐截止后才能完成该餐")
     if db.execute("SELECT 1 FROM meal_actual WHERE day=? AND slot=?",(day,slot)).fetchone(): raise ValueError("该餐已完成，请勿重复登记")
     if db.execute("SELECT 1 FROM orders WHERE day=? AND slot=? AND state='pending'",(day,slot)).fetchone(): raise ValueError("请先处理补餐申请")
     menu=core.get_menu(db,day,slot)
     if not menu or not menu["published"] or menu["closed"]: raise ValueError("该餐未开放")
-    if not policy(db,day[:7]): raise ValueError("财务尚未公布该月收费规则")
     if len(lines)>30: raise ValueError("单餐明细过多")
     booked=set(); booked_qty={}
     for r in db.execute("SELECT items FROM orders WHERE day=? AND slot=? AND state='booked'",(day,slot)):
@@ -189,6 +169,7 @@ def finish_meal(db,token,day,slot,lines,free,reason,actor):
     needed=booked|{k for k,v in free.items() if v}
     used={x["category"] for x in lines}
     if used-set(menu["items"]): raise ValueError("食材必须归入本餐菜单中的类别")
+    if used-needed: raise ValueError("该类别没有员工或厨师用餐记录，请核对餐量；未使用食材保留库存，损耗另行登记")
     if needed-used and not reason.strip(): raise ValueError("已订类别缺少食材使用记录；确实零成本时请说明原因")
     finished={}
     for x in lines:
@@ -250,9 +231,7 @@ def daily(db,day):
 def preview(db,month):
     a,b=core.month_days(month); ended=month<core.today()[:7]
     end=min(b,(date.fromisoformat(core.today())+timedelta(days=1)).isoformat())
-    rule=policy(db,month); caps=rule["caps"] if rule else SUGGESTED
-    issues=[]; rows={}; actual_food=0; employee_food=0; free_food=0; cap_food=0; no_demand=0
-    if not rule: issues.append("财务尚未公布本月收费上限")
+    issues=[]; rows={}; actual_food=0; employee_food=0; free_food=0; no_demand=0
     actuals=db.execute("SELECT * FROM meal_actual WHERE day>=? AND day<? ORDER BY day,slot",(a,end)).fetchall()
     completed={(r["day"],r["slot"]) for r in actuals}
     orders=db.execute("""SELECT o.*,p.name FROM orders o JOIN people p ON p.id=o.person
@@ -278,15 +257,15 @@ def preview(db,month):
             amount=amounts.get(k,0); actual_food+=amount
             entries=pools.get(k,[]); freeq=free.get(k,0)
             weights={p["person"]:d["q"] for p,d in entries}
-            # A separate company bucket is impossible to collide with gateway IDs (colon allowed, space not).
-            if freeq: weights[" company free"]=freeq
+            # Chef meals are tracked separately and transferred to monthly operating costs.
+            if freeq: weights[" chef free"]=freeq
             total_q=sum(weights.values())
             values,left=core.allocate(amount,weights)
-            no_demand+=left; free_food+=values.get(" company free",0)
+            no_demand+=left; free_food+=values.get(" chef free",0)
             for p,d in entries:
-                raw=values[p["person"]]; cap=caps[k]*d["q"]//2; charge=min(raw,cap)
-                d.update(amount=charge,pool_amount=amount,pool_q=total_q,raw_amount=raw,cap_amount=cap,company_subsidy=raw-charge,basis="meal_category")
-                p["food"]+=charge; employee_food+=charge;cap_food+=raw-charge
+                charge=values[p["person"]]
+                d.update(amount=charge,pool_amount=amount,pool_q=total_q,basis="meal_category")
+                p["food"]+=charge; employee_food+=charge
     salary=db.execute("SELECT value FROM settings WHERE key=?",("salary:"+month,)).fetchone()
     base=int(core.setting(db,"salary_cents")); salary_amount=int(salary[0]) if salary else base
     reason=db.execute("SELECT value FROM settings WHERE key=?",("salary_reason:"+month,)).fetchone()
@@ -297,14 +276,6 @@ def preview(db,month):
     op={k:0 for k in OPERATING}
     for r in db.execute("""SELECT e.category,SUM(e.amount) amount FROM operating_expenses e JOIN receipts r ON r.id=e.receipt
         WHERE e.month=? AND r.void=0 GROUP BY e.category""",(month,)): op[r["category"]]=r["amount"]
-    common=salary_amount+op["condiment"]+op["gas"]+op["other"]
-    meals=sum(p["meals"] for p in rows.values())
-    cap=rule["public_cap"] if rule else 0
-    rate=min(common//meals,cap) if meals and ended and rule else 0
-    for p in rows.values():
-        p.update(common=rate*p["meals"],common_pool=common,common_total_q=meals*2,public_rate=rate,public_cap=cap,public_final=ended)
-        p["total"]=p["food"]+p["common"]
-    public_charge=rate*meals
     pending=db.execute("SELECT COUNT(*) FROM orders WHERE day>=? AND day<? AND state='pending'",(a,end)).fetchone()[0]
     if pending: issues.append("仍有补餐待处理："+str(pending))
     future=db.execute("SELECT COUNT(*) FROM orders WHERE day>=? AND day>=? AND day<? AND state='booked'",(a,end,b)).fetchone()[0]
@@ -317,14 +288,28 @@ def preview(db,month):
     if opening+purchase_total-actual_food-loss!=closing: issues.append("库存对账不平，请财务核查")
     # No legacy monetary records are silently carried into this model.
     if db.execute("SELECT 1 FROM costs WHERE void=0 AND day>=? AND day<? LIMIT 1",(a,b)).fetchone(): issues.append("存在V2.2旧计费记录，请使用独立V2.3测试库")
-    actual_cost=actual_food+loss+common+op["equipment"]
+    # Verified ordinary kitchen losses are operating costs, not subsidies.
+    # Equipment category means operating equipment/repair expense; capital assets are outside this ledger.
+    common=salary_amount+sum(op.values())+free_food+loss
+    meals=sum(p["meals"] for p in rows.values())
+    if no_demand: issues.append("存在无人对应的食材消耗 ¥"+core.money(no_demand)+"，请核对原始餐次")
+    if ended and not meals and common: issues.append("本月无计费用餐但存在公共费用 ¥"+core.money(common)+"，无法分摊，不生成账单")
+    allocations,unallocated=core.allocate(common,{p["person"]:p["meals"] for p in rows.values()}) if ended else ({},common)
+    rate=common//meals if meals and ended else 0
+    for p in rows.values():
+        share=allocations.get(p["person"],0)
+        p.update(common=share,common_pool=common,common_total_q=meals*2,public_rate=rate,public_final=ended,
+                 common_remainder=share-rate*p["meals"] if ended else 0)
+        p["total"]=p["food"]+p["common"]
+    public_charge=sum(allocations.values())
+    actual_cost=actual_food+loss+salary_amount+sum(op.values())
     charge=employee_food+public_charge
+    if ended and charge!=actual_cost: issues.append("本月仍有未分摊成本 ¥"+core.money(actual_cost-charge)+"，不得月结")
     costs=dict(salary=salary_amount,salary_base=base,salary_confirmed=salary is not None,salary_state=state,salary_reason=reason[0] if reason else "",salary_note=ack["note"] if ack else "",
       common_parts=dict(condiment=op["condiment"],gas=op["gas"],equipment=op["equipment"],other=op["other"]),
-      common=common,public_cap=cap,public_rate=rate,public_final=ended,public_charge=public_charge,
+      common=common,public_rate=rate,public_final=ended,public_charge=public_charge,public_unallocated=unallocated if ended else None,
       purchases=purchase_total,opening=opening,carry=closing,actual_food=actual_food,food_charge=employee_food,
-      loss=loss,free_food=free_food,cap_food=cap_food,no_demand=no_demand,company_public=common-public_charge if ended else None,
-      company_total=actual_cost-charge if ended else None,actual_cost=actual_cost,projected_cost=actual_cost,charge=charge,
+      loss=loss,free_food=free_food,no_demand=no_demand,actual_cost=actual_cost,projected_cost=actual_cost,charge=charge,
       meals=meals,units=sum(p["units"] for p in rows.values()),difference=charge-actual_cost)
-    return dict(month=month,rows=list(rows.values()),common=common,issues=issues,total=charge,costs=costs,future_orders=future,policy=rule)
+    return dict(month=month,rows=list(rows.values()),common=common,issues=issues,total=charge,costs=costs,future_orders=future,billing_version="2.4")
 
