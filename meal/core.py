@@ -341,14 +341,15 @@ def close_month(db,month,actor):
     record(db,actor,"month.close",month)
     return result
 
-def mark_paid(db,month,person,actor,paid):
-    if person==actor: raise ValueError("不能自行确认本人的收款")
+def mark_paid(db,month,person,actor,paid,reason=""):
+    reason=reason.strip()
+    if person==actor and (not reason or len(reason)>200): raise ValueError("本人收款确认须填写真实到账依据")
     r=db.execute("SELECT * FROM bills WHERE month=? AND person=?",(month,person)).fetchone()
     if not r: raise ValueError("账单不存在")
     if bool(r["paid"])==bool(paid): return
     db.execute("UPDATE bills SET paid=?,paid_by=?,paid_at=? WHERE month=? AND person=?",
                (int(paid),actor,stamp(),month,person))
-    record(db,actor,"bill.paid" if paid else "bill.undo",month+" "+person)
+    record(db,actor,"bill.paid" if paid else "bill.undo",month+" "+person+(" 本人确认："+reason if person==actor else ""))
 
 
 def reopen_month(db,month,actor,reason):
