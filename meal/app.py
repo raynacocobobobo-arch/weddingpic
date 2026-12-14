@@ -18,6 +18,7 @@ from werkzeug.exceptions import HTTPException
 import core
 import inventory
 import legacy
+import weekly_receipts as handoff
 
 ROOT = Path(__file__).resolve().parent
 ROLES = {"chef","manager"}
@@ -56,6 +57,7 @@ def create_app(config=None):
     uploads.mkdir(exist_ok=True)
     with closing(core.connect(folder/"meal.db")) as db, db:
         core.initialize(db)
+        handoff.init(db)
         if not db.execute("SELECT 1 FROM settings WHERE key='v23_stock_ready'").fetchone():
             if any(db.execute("SELECT 1 FROM "+table+" LIMIT 1").fetchone() for table in ("receipts","orders","menus","closings","costs")):
                 raise RuntimeError("V2.3 requires a fresh isolated data directory; archive V2.2 first")
@@ -149,7 +151,7 @@ def create_app(config=None):
 
     def page(name,**kwargs):
         return render_template("index.html",page=name,user=g.user,csrf=session["csrf"],
-                               demo=app.config["DEMO"],today=core.today(),op_token=secrets.token_urlsafe(24),legacy_available=not app.config["DEMO"] and legacy.available(folder),**kwargs)
+                               demo=app.config["DEMO"],today=core.today(),op_token=secrets.token_urlsafe(24),legacy_available=not app.config["DEMO"] and legacy.available(folder),receipt_handoff_allowed=handoff.allowed(g.user),**kwargs)
 
     def home_url():
         return os.environ.get("MEAL_WORKBENCH_URL","/")
@@ -159,7 +161,7 @@ def create_app(config=None):
     @app.get("/health")
     def health():
         db().execute("SELECT 1")
-        return {"ok":True,"version":"2.10.0-dev"}
+        return {"ok":True,"version":"2.11.0-dev"}
 
     @app.get("/demo/<role>")
     def demo_login(role):
@@ -445,9 +447,10 @@ def create_app(config=None):
         total=next(iter(totals)) if len(totals)==1 else None
         return {"text":recognized,"total":total}
 
-    def reject_attachment():
+    def save_pending_attachment():
         f=request.files.get("attachment")
-        if f and f.filename: raise ValueError("新版不保存照片，请刷新页面并使用拍照识别")
+        if not f or not f.filename: return None
+        return handoff.store(folder,f.read(8*1024*1024+1))
 
     def rows_form(c=None,allow_custom=False,recipe_only=False):
         ids=request.form.getlist("item")
@@ -488,7 +491,7 @@ def create_app(config=None):
         attachment=None
         try:
             with write() as c:
-                reject_attachment()
+                attachment=save_pending_attachment()
                 action=request.form.get("action","purchase")
                 token=request.form["op_token"]
                 total=core.cents(request.form.get("total") or "0")
@@ -503,11 +506,12 @@ def create_app(config=None):
                         if not n.strip() and not q and not v: continue
                         lines.append(dict(name=n.strip(),unit=u,qty=q,amount=core.cents(v)))
                     if not request.form.get("total","").strip(): total=sum(x["amount"] for x in lines)
-                    inventory.purchase(c,token,core.today(),lines,total,attachment,g.user["id"])
+                    ev=inventory.purchase(c,token,core.today(),lines,total,attachment,g.user["id"])
+                    handoff.register(c,folder,ev,attachment)
                 else: raise ValueError("无效采购操作")
             flash("已保存，库存及财务流水同步更新")
         except BaseException:
-            if attachment: (uploads/attachment).unlink(missing_ok=True)
+            if attachment: handoff.remove(folder,attachment)
             raise
         return redirect(url_for("purchases"))
 
@@ -532,15 +536,16 @@ def create_app(config=None):
                 if request.form.get("action")=="void":
                     inventory.void_expense(c,int(request.form["event"]),request.form.get("reason",""),g.user["id"])
                 else:
-                    reject_attachment()
+                    attachment=save_pending_attachment()
                     day=core.valid_day(request.form["pay_day"])
                     category=request.form["expense_category"]
                     months=int(request.form.get("months","1")) if category=="gas" else 1
                     if day[:7]!=month: raise ValueError("付款日期须属于当前所选月份")
-                    inventory.expense(c,request.form["op_token"],day,category,core.cents(request.form["total"]),months,request.form["description"].strip(),attachment,g.user["id"])
+                    ev=inventory.expense(c,request.form["op_token"],day,category,core.cents(request.form["total"]),months,request.form["description"].strip(),attachment,g.user["id"])
+                    handoff.register(c,folder,ev,attachment)
             flash("费用已更新")
         except BaseException:
-            if attachment: (uploads/attachment).unlink(missing_ok=True)
+            if attachment: handoff.remove(folder,attachment)
             raise
         return redirect(url_for("expenses",month=month))
 
@@ -664,7 +669,39 @@ def create_app(config=None):
         if "manager" not in g.user["roles"] and not db().execute("SELECT 1 FROM stock_events WHERE receipt=? AND kind='purchase' AND reversed=0",(rid,)).fetchone(): abort(403)
         r=db().execute("SELECT attachment FROM receipts WHERE id=? AND void=0",(rid,)).fetchone()
         if not r or not r["attachment"]: abort(404)
+        if handoff.PATH.fullmatch(r["attachment"]):
+            row=db().execute("SELECT w.*,r.actor FROM weekly_receipts w JOIN receipts r ON r.id=w.receipt WHERE w.receipt=?",(rid,)).fetchone()
+            if not row or (not handoff.allowed(g.user) and row["actor"]!=g.user["id"]): abort(403)
+            raw=handoff.read(folder,row["name"],row["sha"])
+            mime={"jpg":"image/jpeg","png":"image/png","webp":"image/webp"}[row["name"].rsplit(".",1)[1]]
+            return app.response_class(raw,mimetype=mime)
         return send_from_directory(uploads,r["attachment"])
+
+    @app.get("/manage/receipt-handoff")
+    def receipt_handoff_page():
+        require("manager")
+        if not handoff.allowed(g.user): abort(403)
+        return page("receipt_handoff",batches=handoff.state(db(),g.user))
+
+    @app.get("/manage/receipt-handoff/<bid>/<int:part>")
+    def receipt_handoff_download(bid,part):
+        require("manager")
+        if not handoff.allowed(g.user): abort(403)
+        with write() as c:
+            raw=handoff.package(c,folder,g.user,bid,part)
+            handoff.downloaded(c,g.user,bid,part)
+        return app.response_class(raw,mimetype="application/zip",headers={"Content-Disposition":f"attachment; filename=meal-receipts-{bid}-{part}.zip"})
+
+    @app.post("/manage/receipt-handoff/<bid>/ack")
+    def receipt_handoff_ack(bid):
+        require("manager")
+        if not handoff.allowed(g.user): abort(403)
+        with write() as c:
+            handoff.acknowledge(c,g.user,bid,request.form.get("saved")=="1")
+            handoff.mark_cleanup(c)
+        with write() as c: handoff.finish_cleanup(c,folder)
+        flash("已确认移交，已归档凭证完成清理")
+        return redirect(url_for("receipt_handoff_page"))
 
     @app.get("/ledger")
     def ledger():
