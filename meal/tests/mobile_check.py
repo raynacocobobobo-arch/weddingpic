@@ -96,9 +96,8 @@ def run():
                     page.wait_for_load_state("networkidle")
                     assert page.locator('input[name=output]').input_value()=="20"
                     assert page.locator("[data-use-row]").count()==3
-                    check(page,"/costs",base)
-                    assert "待核对事项" not in page.locator("main").inner_text()
-                    assert "当月费用核算" not in page.locator("main").inner_text()
+                    assert page.goto(base+"/costs").status==403
+                    assert page.locator(".bottom-nav a").count()==4
                     check(page,"/purchases",base)
                     assert "运营采购" not in page.locator("main").inner_text()
                     page.locator('[data-purchase-item]').first.select_option("__custom__")
@@ -106,6 +105,13 @@ def run():
                     page.locator('[data-add=purchase]').click()
                     assert page.locator('[data-entries=purchase] [data-entry-row]').count()==2
                     check(page,"/kitchen/menus",base)
+                    assert page.locator("[data-quick-form]").count()>=3
+                    page.locator("[data-quick-form]").first.locator("select").select_option("__custom__")
+                    page.locator("[data-quick-form]").first.locator("input[name=custom]").fill("手机新菜"+str(width))
+                    page.locator("[data-quick-form]").first.locator("button").click()
+                    page.wait_for_load_state("networkidle")
+                    assert page.locator("[data-quick-form]").first.locator("select").input_value()=="手机新菜"+str(width)
+                    page.screenshot(path=str(out/f"{width}-menu.png"))
                     check(page,"/kitchen/use?day=2030-01-07&slot=lunch",base)
                     check(page,"/demo/manager",base)
                     check(page,"/manage/daily",base)
