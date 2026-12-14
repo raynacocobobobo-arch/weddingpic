@@ -240,6 +240,20 @@ def cancel(db,person,day,slot,actor,staff=False):
     db.execute("UPDATE orders SET state='cancelled',updated=? WHERE id=?",(stamp(),r["id"]))
     record(db,actor,"order.cancel",r["id"])
 
+def correct_order(db,order_id,amounts,reason,actor):
+    r=db.execute("SELECT * FROM orders WHERE id=? AND state='booked'",(order_id,)).fetchone()
+    if not r or not reason.strip() or len(reason)>200: raise ValueError("请填写有效的餐量更正原因")
+    check_open(db,r["day"])
+    if db.execute("SELECT 1 FROM meal_actual WHERE day=? AND slot=?",(r["day"],r["slot"])).fetchone(): raise ValueError("已核算餐次须由财务先撤回")
+    menu=get_menu(db,r["day"],r["slot"])
+    if not menu or not menu["published"] or menu["closed"] or set(amounts)-set(menu["items"]): raise ValueError("菜单不匹配")
+    items={}
+    for k,q in amounts.items():
+        if type(q)!=int or not 0<=q<=60 or (k in ("bun","bread","dumpling","bao") and q%2): raise ValueError("餐量错误")
+        if q: items[k]={"q":q,"name":menu["items"][k],"price":None}
+    record(db,actor,"order.correct",dump({"id":order_id,"before":json.loads(r["items"]),"after":items,"reason":reason}))
+    db.execute("UPDATE orders SET items=?,state=?,updated=? WHERE id=?",(dump(items),"booked" if items else "cancelled",stamp(),order_id))
+
 def approve(db,order_id,actor,accept):
     r=db.execute("SELECT * FROM orders WHERE id=?",(order_id,)).fetchone()
     if not r or r["state"]!="pending": raise ValueError("该补餐已处理")
@@ -281,13 +295,14 @@ def close_month(db,month,actor):
 
 def mark_paid(db,month,person,actor,paid,reason=""):
     reason=reason.strip()
-    if person==actor and (not reason or len(reason)>200): raise ValueError("本人收款确认须填写真实到账依据")
+    if (person==actor or not paid) and not reason: raise ValueError("本人收款确认或撤销收款须填写真实依据")
+    if len(reason)>200: raise ValueError("收款备注过长")
     r=db.execute("SELECT * FROM bills WHERE month=? AND person=?",(month,person)).fetchone()
     if not r: raise ValueError("账单不存在")
     if bool(r["paid"])==bool(paid): return
     db.execute("UPDATE bills SET paid=?,paid_by=?,paid_at=? WHERE month=? AND person=?",
                (int(paid),actor,stamp(),month,person))
-    record(db,actor,"bill.paid" if paid else "bill.undo",month+" "+person+(" 本人确认："+reason if person==actor else ""))
+    record(db,actor,"bill.paid" if paid else "bill.undo",month+" "+person+(" 依据："+reason if reason else ""))
 
 
 def reopen_month(db,month,actor,reason):
@@ -316,15 +331,23 @@ def month_result(db,month):
         return result,True
     return preview(db,month),False
 
+def salary_base(db,month):
+    valid_month(month)
+    r=db.execute("SELECT value FROM settings WHERE key=?",("salary_base:"+month,)).fetchone()
+    if r: return int(r[0])
+    r=db.execute("SELECT value FROM settings WHERE key LIKE 'salary_base:%' AND key<=? ORDER BY key DESC LIMIT 1",("salary_base:"+month,)).fetchone()
+    return int(r[0]) if r else int(setting(db,"salary_cents"))
+
 def confirm_salary(db,month,amount,actor,reason=""):
     valid_month(month)
     if month>today()[:7]: raise ValueError("不能确认未来月份工资")
     live=setting(db,"go_live")
     check_open(db,live if live.startswith(month) else month+"-01")
-    base=int(setting(db,"salary_cents"))
+    base=salary_base(db,month)
     reason=reason.strip()
     if len(reason)>200 or (amount!=base and not reason):
         raise ValueError("实际工资不同于基本工资时，请说明调整依据")
+    db.execute("INSERT OR IGNORE INTO settings VALUES(?,?)",("salary_base:"+month,str(base)))
     old=db.execute("SELECT value FROM settings WHERE key=?",("salary:"+month,)).fetchone()
     db.execute("INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                ("salary:"+month,str(amount)))
