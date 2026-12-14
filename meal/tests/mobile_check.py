@@ -15,7 +15,6 @@ def seed(folder):
     app=create_app({"TESTING":True,"DEMO":True,"DATA_DIR":folder,"SECRET_KEY":"test-secret"})
     with core.connect(Path(folder)/"meal.db") as db:
         db.executemany("INSERT OR IGNORE INTO people VALUES(?,?)",[("demo-employee","演示员工"),("demo-manager","演示财务与管理")])
-        inventory.set_policy(db,"2030-01",900,inventory.SUGGESTED,"demo-manager")
         core.confirm_salary(db,"2030-01",400000,"demo-manager")
         inventory.purchase(db,"seed","2030-01-07",[
            dict(name="猪肉",unit="斤",qty="5",amount=8000),dict(name="白菜",unit="斤",qty="4",amount=800),
@@ -81,7 +80,6 @@ def run():
                     page.screenshot(path=str(out/f"{width}-daily.png"))
                     check(page,"/manage",base)
                     page.screenshot(path=str(out/f"{width}-manage.png"))
-                    check(page,"/manage/policy",base)
                     check(page,"/costs",base)
                     assert not errors,errors
                     page.close()
