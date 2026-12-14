@@ -4,3 +4,5 @@
 
 /* V2.2: compact native menu pickers, traceable personal bill */
 [hidden]{display:none!important}.menu-pickers{display:grid;gap:8px}.picker-row{display:grid;gap:4px}.picker-row label{margin:2px 0;gap:4px}.menu-pickers details{padding:9px 0;border-top:1px solid var(--line)}.menu-pickers select{min-height:40px}.bill-detail{padding:10px 0;border-bottom:1px solid var(--line)}.bill-detail:last-child{border-bottom:0}.bill-detail .formula{margin:5px 0 0;font-size:12px;line-height:1.6;color:#526b58;overflow-wrap:anywhere}.bill-detail small{display:block;margin-top:4px}.cost-lines .cost-total{padding-top:10px}.demo{font-size:12px}
+
+.demo-switch{padding:6px 10px;margin:0 0 8px;color:var(--muted);font-size:12px;background:#fff8e8;border-radius:8px}.demo-switch .links{margin:6px 0 0}#extra-staples{display:grid;gap:8px}#add-staple{width:100%;padding:8px;font-size:13px}
