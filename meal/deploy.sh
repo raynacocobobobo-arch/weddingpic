@@ -2,6 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 umask 077
+if [ "$(id -u)" -ne 0 ]; then echo "Please run as root: sudo bash deploy.sh" >&2; exit 2; fi
 if [ ! -f .env ]; then
   cp .env.example .env
   python3 - <<'PY'
@@ -20,7 +21,7 @@ if ! grep -Eq '^MEAL_GO_LIVE=[0-9]{4}-[0-9]{2}-[0-9]{2}$' .env; then
   echo "Set MEAL_GO_LIVE first." >&2; exit 2
 fi
 mkdir -p data/uploads backups
-if [ "$(id -u)" -eq 0 ]; then chown -R 10001:10001 data; else sudo chown -R 10001:10001 data; fi
+chown -R 10001:10001 data
 if [ -f data/meal.db ]; then bash backup.sh; fi
 docker compose config --quiet
 docker compose build
