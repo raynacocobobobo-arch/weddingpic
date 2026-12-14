@@ -157,7 +157,7 @@ def create_app(config=None):
     @app.get("/health")
     def health():
         db().execute("SELECT 1")
-        return {"ok":True,"version":"2.7.0-dev"}
+        return {"ok":True,"version":"2.8.0-dev"}
 
     @app.get("/demo/<role>")
     def demo_login(role):
@@ -647,6 +647,7 @@ def create_app(config=None):
 
     @app.get("/ledger")
     def ledger():
+        if "manager" in g.user["roles"]: return redirect(url_for("manage",month=request.args.get("month",core.today()[:7])))
         if "chef" in g.user["roles"] and "manager" not in g.user["roles"]: return redirect(url_for("kitchen"))
         month=core.valid_month(request.args.get("month",core.today()[:7]))
         a,b=core.month_days(month)
@@ -660,31 +661,6 @@ def create_app(config=None):
         result,_=core.month_result(db(),month)
         trace=next((p for p in result["rows"] if p["person"]==g.user["id"]),None)
         return page("ledger",month=month,closed=bool(closed),own=own,history=history,public=public,trace=trace,summary=result.get("costs"),future_orders=result.get("future_orders",0))
-
-    @app.get("/feedback")
-    def feedback():
-        return page("feedback")
-
-    @app.post("/feedback")
-    def submit_feedback():
-        tags=[x for x in request.form.getlist("tags") if x in TAGS]
-        body=request.form.get("body","").strip()
-        if not tags and not body: raise ValueError("请填写建议")
-        if len(body)>500: raise ValueError("建议不超过500字")
-        with write() as c:
-            count=c.execute("SELECT COUNT(*) FROM feedback WHERE person=? AND created>=?",(g.user["id"],core.today())).fetchone()[0]
-            if count>=5: raise ValueError("今日建议提交次数已达上限")
-            c.execute("INSERT INTO feedback(person,anonymous,tags,body,created) VALUES(?,?,?,?,?)",
-                      (g.user["id"],int(request.form.get("anonymous")=="1"),core.dump(tags),body,core.stamp()))
-        flash("已提交，谢谢你的建议")
-        return redirect(url_for("employee"))
-
-    @app.get("/feedback/inbox")
-    def inbox():
-        require("chef","manager")
-        rows=db().execute("""SELECT f.created,f.tags,f.body,CASE WHEN f.anonymous=1 THEN '匿名员工' ELSE p.name END name
-                FROM feedback f JOIN people p ON p.id=f.person ORDER BY f.id DESC LIMIT 100""").fetchall()
-        return page("inbox",rows=[dict(r,tags=json.loads(r["tags"])) for r in rows])
 
     @app.get("/costs")
     def cost_overview():
@@ -725,7 +701,7 @@ def create_app(config=None):
         month=core.valid_month(request.args.get("month",core.today()[:7]))
         result,closed=core.month_result(db(),month)
         bills={r["person"]:dict(r) for r in db().execute("SELECT * FROM bills WHERE month=?",(month,))}
-        return page("manage",month=month,closed=closed,result=result,bills=bills,
+        return page("manage",month=month,closed=closed,result=result,bills=bills,show_checks=month<core.today()[:7] or request.args.get("check")=="1",
                     received=sum(r["total"] for r in bills.values() if r["paid"]),
                     any_paid=any(r["paid"] for r in bills.values()),
                     daily=inventory.daily(db(),core.today()),current_stock=sum(r["value"] for r in inventory.stock(db())),config={**{k:core.setting(db(),k) for k in core.DEFAULTS},"salary_cents": core.salary_base(db(),month)})
