@@ -130,3 +130,6 @@ document.addEventListener("click",e=>{
 });
 document.addEventListener("submit",e=>{if(e.target.dataset.confirm&&!confirm(e.target.dataset.confirm))e.preventDefault();});
 document.querySelectorAll("form[data-historical]").forEach(form=>form.querySelectorAll("[data-inline-buy]").forEach(el=>el.style.display="none"));
+
+// V2.7: save only the changed menu item; custom names need explicit save.
+document.querySelectorAll("[data-quick-form]").forEach(form=>{const select=form.querySelector("[data-quick-choice]"), custom=form.querySelector("[data-quick-custom]"), input=custom.querySelector("input");select.addEventListener("change",()=>{const isCustom=select.value==="__custom__"||select.value.endsWith("|__custom__");custom.hidden=!isCustom;input.disabled=!isCustom;input.required=isCustom;if(isCustom){input.focus();return;}if(!select.value&&form.querySelector('[name=category]').value==="staple"&&!form.querySelector('[name=previous]').value)return;form.requestSubmit();});});
