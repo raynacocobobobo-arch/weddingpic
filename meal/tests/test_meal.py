@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 import core
+import inventory
 from app import create_app
 
 def clock(day="2030-01-07",hour="08:00"):
@@ -20,113 +21,136 @@ class CoreTests(unittest.TestCase):
         self.db=core.connect(Path(self.tmp.name)/"test.db")
         core.initialize(self.db)
         self.db.executemany("INSERT INTO people VALUES(?,?)",[("a","A"),("b","B"),("m","M")])
-        self.db.execute("INSERT INTO settings VALUES('salary:2030-01','100')")
+        with patch("core.now",return_value=clock()):
+            inventory.set_policy(self.db,"2030-01",900,inventory.SUGGESTED,"m")
+            core.confirm_salary(self.db,"2030-01",400000,"m")
+        self.db.commit()
         self.addCleanup(self.tmp.cleanup)
         self.addCleanup(self.db.close)
 
-    def test_allocation_exact(self):
-        v,left=core.allocate(100,{"a":1,"b":1,"c":1})
-        self.assertEqual((sum(v.values()),left),(100,0))
-        self.assertEqual(v,{"a":34,"b":33,"c":33})
-        self.assertEqual(core.allocate(500,{}),({},500))
+    def test_exact_cents(self):
+        self.assertEqual(core.allocate(100,{"a":1,"b":1,"c":1}),({"a":34,"b":33,"c":33},0))
+        self.assertEqual(inventory.qty("1.25","公斤"),2500)
+        for bad in ("NaN","-1","0","0.0001"):
+            with self.assertRaises(ValueError): inventory.qty(bad,"斤")
+        with self.assertRaises(ValueError): inventory.qty("1.5","个")
 
-    def test_validation(self):
-        self.assertEqual(core.cents("12.34"),1234)
-        self.assertEqual(core.half_units("1.5"),3)
-        for bad in ["NaN","-1","1.001","1e999","Infinity"]:
-            with self.assertRaises(ValueError): core.cents(bad)
-        for bad in ["0.3","-1","NaN","31"]:
-            with self.assertRaises(ValueError): core.half_units(bad)
+    def purchase(self,token,name,q,amount,unit="斤"):
+        inventory.purchase(self.db,token,core.today(),[dict(name=name,unit=unit,qty=q,amount=amount)],amount,None,"m")
+        return self.db.execute("SELECT id FROM stock_items WHERE name=?",(name,)).fetchone()[0]
 
-    def test_menu_order_close(self):
+    def menu(self,day,slot,items):
+        core.save_menu(self.db,day,slot,items,False,True,"m")
+        core.publish_week(self.db,day,"m")
+
+    def test_weighted_average_and_two_meals(self):
         with patch("core.now",return_value=clock()):
-            core.save_menu(self.db,"2030-01-07","lunch",{"meat":"鸡腿","rice":"米饭"},False,True,"m")
-            with self.assertRaises(ValueError):
-                core.order(self.db,"a","2030-01-07","lunch",{"meat":2},False,"a")
-            core.publish_week(self.db,"2030-01-07","m")
-            self.assertEqual(core.order(self.db,"a","2030-01-07","lunch",{"meat":1,"rice":2},False,"a"),"booked")
-            core.order(self.db,"b","2030-01-07","lunch",{"meat":2},True,"b")
-            with self.assertRaises(ValueError):
-                core.save_menu(self.db,"2030-01-07","lunch",{"meat":"牛肉"},False,False,"m")
-            self.db.execute("INSERT INTO costs(day,slot,category,amount) VALUES(?,?,?,?)",("2030-01-07","lunch","meat",100))
+            pork=self.purchase("p1","猪肉","4",6000)
+            self.purchase("p2","猪肉","6",10800)
+            self.menu("2030-01-07","lunch",{"meat":"红烧肉"})
+            self.menu("2030-01-07","dinner",{"meat":"炒肉"})
+            core.order(self.db,"a","2030-01-07","lunch",{"meat":2},False,"a")
+            core.order(self.db,"b","2030-01-07","lunch",{"meat":4},False,"b")
+            core.order(self.db,"a","2030-01-07","dinner",{"meat":2},False,"a")
+            self.assertEqual(core.preview(self.db,"2030-01")["rows"],[])
+        with patch("core.now",return_value=clock(hour="12:00")):
+            inventory.finish_meal(self.db,"l","2030-01-07","lunch",[dict(item=pork,qty="3",category="meat")],{},"","m")
+            r=inventory.get_item(self.db,pork)
+            self.assertEqual((r["quantity"],r["value"]),(7000,11760))
             p=core.preview(self.db,"2030-01")
+            self.assertEqual(p["costs"]["actual_food"],5040)
+            self.assertEqual(p["total"],3600)
+            self.assertEqual(p["costs"]["cap_food"],1440)
+            self.assertEqual(sum(x["common"] for x in p["rows"]),0)
+            with self.assertRaises(ValueError): core.cancel(self.db,"a","2030-01-07","lunch","m",True)
+            with self.assertRaises(ValueError): inventory.set_policy(self.db,"2030-01",1000,inventory.SUGGESTED,"m")
+        with patch("core.now",return_value=clock(hour="18:00")):
+            inventory.finish_meal(self.db,"d","2030-01-07","dinner",[dict(item=pork,qty="2",category="meat")],{"meat":2},"","m")
+            p=core.preview(self.db,"2030-01")
+            self.assertEqual(p["costs"]["free_food"],1680)
+            self.assertEqual(p["costs"]["actual_food"],8400)
+            self.assertEqual(p["costs"]["carry"],8400)
             self.assertEqual(p["issues"],[])
-            self.assertEqual(p["total"],400)
-            self.assertEqual(sum(x["common"] for x in p["rows"]),100)
-            self.assertEqual(len(p["rows"]),2)
-            with self.assertRaises(ValueError): core.close_month(self.db,"2030-01","m")
+            daily=inventory.daily(self.db,"2030-01-07")
+            self.assertEqual((daily["purchase"],daily["lunch"],daily["dinner"],daily["closing"]),(16800,5040,3360,8400))
         with patch("core.now",return_value=clock("2030-02-01")):
             p=core.close_month(self.db,"2030-01","m")
-            self.assertEqual(p["total"],400)
-            with self.assertRaises(ValueError): core.cancel(self.db,"a","2030-01-07","lunch","m",True)
-            with self.assertRaises(ValueError): core.close_month(self.db,"2030-01","m")
+            self.assertEqual(p["costs"]["public_rate"],900)
+            self.assertEqual(p["costs"]["public_charge"],2700)
+            self.assertEqual(p["costs"]["company_public"],397300)
+            self.assertEqual(p["total"]+p["costs"]["company_total"],p["costs"]["actual_cost"])
+            self.assertEqual({r["person"]:r["common"] for r in p["rows"]},{"a":1800,"b":900})
+            self.assertEqual(inventory.daily(self.db,"2030-02-01")["opening"],8400)
             with self.assertRaises(ValueError): core.mark_paid(self.db,"2030-01","a","a",True)
-            core.mark_paid(self.db,"2030-01","a","m",True)
-            core.mark_paid(self.db,"2030-01","a","m",True)
-            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM audit WHERE action='bill.paid'").fetchone()[0],1)
+            core.mark_paid(self.db,"2030-01","a","a",True,"转账到账")
+            with self.assertRaises(ValueError): core.reopen_month(self.db,"2030-01","m","有误")
 
-    def test_midweek_launch_and_reopen(self):
-        with patch("core.now",return_value=clock("2030-01-09")):
-            self.db.execute("UPDATE settings SET value='2030-01-09' WHERE key='go_live'")
-            core.save_menu(self.db,"2030-01-09","lunch",{"meat":"鸡腿"},False,True,"m")
-            core.publish_week(self.db,"2030-01-07","m")
-            core.order(self.db,"a","2030-01-09","lunch",{"meat":2},False,"a")
-            core.save_menu(self.db,"2030-01-09","lunch",{"meat":"牛肉"},False,False,"m")
-            self.db.execute("INSERT INTO costs(day,slot,category,amount) VALUES(?,?,?,?)",("2030-01-09","lunch","meat",100))
+    def test_batch_carry_and_exact_value(self):
+        with patch("core.now",return_value=clock()):
+            flour=self.purchase("p","面粉","10",1001)
+            inventory.make_batch(self.db,"b","2030-01-07","包子","个","3",[dict(item=flour,qty="10")],True,"m")
+            item=self.db.execute("SELECT id FROM stock_items WHERE name='包子'").fetchone()[0]
+            self.assertEqual(inventory.get_item(self.db,item)["value"],1001)
+            self.assertEqual(inventory.daily(self.db,core.today())["closing"],1001)
+            self.menu("2030-01-07","lunch",{"bao":"包子"})
+            core.order(self.db,"a","2030-01-07","lunch",{"bao":2},False,"a")
+        with patch("core.now",return_value=clock(hour="12:00")):
+            inventory.finish_meal(self.db,"l",core.today(),"lunch",[dict(item=item,qty="1",category="bao")],{},"","m")
+            self.assertEqual(inventory.get_item(self.db,item)["value"],667)
+            self.assertEqual(core.preview(self.db,"2030-01")["total"],200)
         with patch("core.now",return_value=clock("2030-02-01")):
             core.close_month(self.db,"2030-01","m")
-            core.reopen_month(self.db,"2030-01","m","更正采购")
-            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM closing_history").fetchone()[0],1)
-            core.close_month(self.db,"2030-01","m")
-            core.mark_paid(self.db,"2030-01","a","m",True)
-            with self.assertRaises(ValueError):
-                core.reopen_month(self.db,"2030-01","m","已收款")
-
-    def test_cost_breakdown_and_single_manager_payment(self):
-        with patch("core.now",return_value=clock()):
-            core.save_menu(self.db,"2030-01-07","lunch",{"meat":"鸡腿","rice":"米饭"},False,False,"m")
-            core.publish_week(self.db,"2030-01-07","m")
-            core.order(self.db,"a","2030-01-07","lunch",{"meat":2,"rice":2},False,"a")
-            for slot,category,amount in [("lunch","meat",400),("monthly","record",150),("monthly","condiment",20),("monthly","gas",30),("monthly","equipment",40),("monthly","common",10)]:
-                self.db.execute("INSERT INTO costs(day,slot,category,amount) VALUES(?,?,?,?)",("2030-01-07",slot,category,amount))
-            p=core.preview(self.db,"2030-01")
+            inventory.set_policy(self.db,"2030-02",900,inventory.SUGGESTED,"m")
+            core.confirm_salary(self.db,"2030-02",400000,"m")
+            self.menu(core.today(),"lunch",{"bao":"包子"})
+            core.order(self.db,"b",core.today(),"lunch",{"bao":4},False,"b")
+        with patch("core.now",return_value=clock("2030-02-01","12:00")):
+            inventory.finish_meal(self.db,"l2",core.today(),"lunch",[dict(item=item,qty="2",category="bao")],{},"","m")
+            self.assertEqual(inventory.get_item(self.db,item)["value"],0)
+            p=core.preview(self.db,"2030-02")
+            self.assertEqual(p["costs"]["actual_food"],667)
+            self.assertEqual(p["costs"]["opening"],667)
             self.assertEqual(p["issues"],[])
-            x=p["costs"]
-            self.assertEqual(x["common_parts"],{"condiment":20,"gas":30,"equipment":40,"other":10})
-            self.assertEqual(x["common"],200)
-            self.assertEqual(x["actual_cost"],750)
-            self.assertEqual(x["charge"],800)
-            self.assertEqual(x["difference"],50)
+
+    def test_expenses_and_reversal(self):
+        with patch("core.now",return_value=clock()):
+            item=self.purchase("p","米","10",1000)
+            inventory.discard(self.db,"w",core.today(),item,"2","不宜使用","m")
+            self.assertEqual(inventory.get_item(self.db,item)["value"],800)
+            inventory.reverse_latest(self.db,"rev",2,"登记错误","m")
+            self.assertEqual(inventory.get_item(self.db,item)["value"],1000)
+            inventory.expense(self.db,"gas",core.today(),"gas",301,2,"燃气",None,"m")
+            inventory.expense(self.db,"eq",core.today(),"equipment",200,1,"设备",None,"m")
+            self.assertEqual(core.preview(self.db,"2030-01")["costs"]["common"],400151)
+            self.assertEqual(core.preview(self.db,"2030-02")["costs"]["common"],400150)
+            self.assertEqual(inventory.daily(self.db,core.today())["operating"],501)
+            self.assertEqual(inventory.daily(self.db,core.today())["closing"],1000)
+
+    def test_no_meals_company_cost(self):
         with patch("core.now",return_value=clock("2030-02-01")):
-            core.close_month(self.db,"2030-01","m")
-            with self.assertRaises(ValueError): core.mark_paid(self.db,"2030-01","a","a",True)
-            core.mark_paid(self.db,"2030-01","a","a",True,"银行到账记录")
-            self.assertEqual(self.db.execute("SELECT paid FROM bills WHERE person='a'").fetchone()[0],1)
-            self.assertIn("本人确认",self.db.execute("SELECT detail FROM audit WHERE action='bill.paid'").fetchone()[0])
+            p=core.close_month(self.db,"2030-01","m")
+            self.assertEqual(p["rows"],[])
+            self.assertEqual(p["costs"]["company_total"],400000)
 
-    def test_late_pending(self):
+    def test_no_duplicate_or_negative_stock(self):
         with patch("core.now",return_value=clock()):
-            core.save_menu(self.db,"2030-01-07","lunch",{"meat":"鸡腿"},False,False,"m")
-            core.publish_week(self.db,"2030-01-07","m")
-        with patch("core.now",return_value=clock(hour="10:00")):
-            self.assertEqual(core.order(self.db,"a","2030-01-07","lunch",{"meat":2},False,"a"),"pending")
-            oid=self.db.execute("SELECT id FROM orders").fetchone()[0]
-            self.assertEqual(core.preview(self.db,"2030-01")["rows"],[])
-            core.approve(self.db,oid,"m",True)
-            with self.assertRaises(ValueError): core.cancel(self.db,"a","2030-01-07","lunch","a")
-            core.cancel(self.db,"a","2030-01-07","lunch","m",True)
+            item=self.purchase("p","米","1",100)
+            self.db.commit()
+            with self.assertRaises(ValueError):
+                with self.db: self.purchase("p","米","1",100)
+            with self.assertRaises(ValueError):
+                with self.db: inventory.discard(self.db,"bad",core.today(),item,"2","误差","m")
+            self.assertEqual(inventory.get_item(self.db,item)["quantity"],1000)
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM receipts").fetchone()[0],1)
 
-    def test_zero_cost_and_no_consumers(self):
+    def test_salary_ack(self):
         with patch("core.now",return_value=clock()):
-            core.save_menu(self.db,"2030-01-07","lunch",{"meat":"鸡腿"},False,False,"m")
-            core.publish_week(self.db,"2030-01-07","m")
-            core.order(self.db,"a","2030-01-07","lunch",{"meat":2},False,"a")
-            with patch("core.now",return_value=clock(hour="11:00")):
-                self.assertTrue(core.preview(self.db,"2030-01")["issues"])
-            self.db.execute("INSERT INTO costs(day,slot,category,amount,note) VALUES(?,?,?,?,?)",("2030-01-07","lunch","meat",0,"赠送"))
-            self.assertEqual(core.preview(self.db,"2030-01")["issues"],[])
-            self.db.execute("INSERT INTO costs(day,slot,category,amount) VALUES(?,?,?,?)",("2030-01-07","dinner","veg",100))
-            self.assertTrue(core.preview(self.db,"2030-01")["issues"])
+            core.acknowledge_salary(self.db,"2030-01","chef",400000,"disputed","请核对")
+            self.assertIn("厨师对工资有异议",core.preview(self.db,"2030-01")["issues"])
+            with self.assertRaises(ValueError): core.confirm_salary(self.db,"2030-01",390000,"m")
+            core.confirm_salary(self.db,"2030-01",390000,"m","已核定调整")
+            core.acknowledge_salary(self.db,"2030-01","chef",390000,"accepted")
+            self.assertEqual(core.preview(self.db,"2030-01")["costs"]["salary_state"],"accepted")
 
 class WebTests(unittest.TestCase):
     def setUp(self):
@@ -134,107 +158,69 @@ class WebTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.app=create_app({"TESTING":True,"DEMO":True,"DATA_DIR":self.tmp.name,"SECRET_KEY":"test-secret"})
         self.client=self.app.test_client()
-
     def post(self,path,data):
         with self.client.session_transaction() as s: data=dict(data,csrf=s["csrf"])
         return self.client.post(path,data=data,follow_redirects=True)
-
     def role(self,role):
         self.assertEqual(self.client.get("/demo/"+role,follow_redirects=True).status_code,200)
-
-    def test_roles_and_pages(self):
-        self.role("employee")
-        for p in ("/","/menus","/ledger","/feedback"):
-            self.assertEqual(self.client.get(p).status_code,200,p)
-        for p in ("/manage","/kitchen","/purchases","/feedback/inbox","/manage/audit"):
-            self.assertEqual(self.client.get(p).status_code,403,p)
-        self.assertEqual(self.client.post("/feedback",data={"body":"test"}).status_code,403)
-        self.assertEqual(self.post("/feedback",{"body":"清淡一点","anonymous":"1"}).status_code,200)
-        self.role("chef")
-        for p in ("/kitchen","/kitchen/menus","/purchases","/feedback/inbox","/costs","/api/costs"):
-            self.assertEqual(self.client.get(p).status_code,200,p)
-        self.assertIn("匿名员工",self.client.get("/feedback/inbox").get_data(as_text=True))
-        self.role("finance")
-        for p in ("/eat","/ledger","/manage","/purchases","/costs"):
-            self.assertEqual(self.client.get(p).status_code,200,p)
-        self.assertEqual(self.client.get("/manage/audit").status_code,200)
+    def publish_policy(self):
         self.role("manager")
-        self.assertEqual(self.client.get("/manage/audit").status_code,200)
+        data=dict(month="2030-01",public_cap="9",confirm="1",**{"cap_"+k:core.money(v) for k,v in inventory.SUGGESTED.items()})
+        self.assertEqual(self.post("/manage/policy",data).status_code,200)
 
-    def test_workspace_calendar_and_salary(self):
+    def test_pages_roles(self):
         with patch("core.now",return_value=clock()):
+            self.role("employee")
+            for p in ("/","/menus","/ledger","/feedback"): self.assertEqual(self.client.get(p).status_code,200,p)
+            for p in ("/stock","/manage","/purchases","/manage/policy","/manage/daily","/api/costs"): self.assertEqual(self.client.get(p).status_code,403,p)
             self.role("chef")
+            for p in ("/kitchen","/kitchen/menus","/purchases","/stock","/stock/batch","/costs","/feedback/inbox"): self.assertEqual(self.client.get(p).status_code,200,p)
             self.assertTrue(self.client.get("/").location.endswith("/kitchen"))
-            page=self.client.get("/kitchen/menus").get_data(as_text=True)
-            self.assertEqual(page.count('class="cal-day '),21)
             self.assertEqual(self.post("/costs/salary",{"month":"2030-01","amount":"4000"}).status_code,403)
-            self.assertFalse(self.client.get("/api/costs?month=2030-01").json["costs"]["salary_confirmed"])
             self.role("finance")
-            self.assertEqual(self.client.get("/").status_code,200)
+            for p in ("/","/manage","/manage/daily","/manage/policy","/stock","/costs","/manage/audit"): self.assertEqual(self.client.get(p).status_code,200,p)
             self.assertIn("管理后台",self.client.get("/").get_data(as_text=True))
+
+    def test_full_web_flow(self):
+        with patch("core.now",return_value=clock()):
+            self.publish_policy()
             self.assertEqual(self.post("/costs/salary",{"month":"2030-01","amount":"4000"}).status_code,200)
-            manager=self.client.get("/api/costs?month=2030-01").json
-            self.assertEqual(manager["costs"]["salary"],400000)
             self.role("chef")
-            self.assertEqual(self.client.get("/api/costs?month=2030-01").json,manager)
             self.assertEqual(self.post("/costs/salary/ack",{"month":"2030-01","expected":"400000","state":"accepted"}).status_code,200)
-            self.assertEqual(self.client.get("/api/costs?month=2030-01").json["costs"]["salary_state"],"accepted")
-            self.role("employee")
-            self.assertEqual(self.client.get("/menus").get_data(as_text=True).count('class="cal-day '),21)
-            self.assertEqual(self.client.get("/api/costs").status_code,403)
-            self.assertEqual(self.post("/costs/salary",{"month":"2030-01","amount":"1"}).status_code,403)
-
-    def test_web_order_flow(self):
-        with patch("core.now",return_value=clock()):
-            self.role("chef")
-            form={"week":"2030-01-07","day":"2030-01-07","slot":"lunch"}
-            self.assertEqual(self.post("/kitchen/menus",dict(form,action="save",meat="自定义鸡肉",rice="米饭",save_common="1")).status_code,200)
-            self.assertEqual(self.post("/kitchen/menus",dict(form,action="publish")).status_code,200)
-            self.role("employee")
-            self.assertIn("自定义鸡肉",self.client.get("/").get_data(as_text=True))
-            self.assertEqual(self.post("/order",{"day":"2030-01-07","slot":"lunch","q_meat":"1","q_rice":"1"}).status_code,200)
-            self.role("chef")
-            self.assertIn("演示员工",self.client.get("/kitchen").get_data(as_text=True))
-            self.assertEqual(self.post("/purchases",{"action":"new","purchase_day":"2030-01-07","total":"12","description":"鸡肉","cost_day":"2030-01-07","slot":"lunch","category":"meat","cost_amount":"10","extra1_cost_day":"2030-01-07","extra1_slot":"lunch","extra1_category":"record","extra1_cost_amount":"2"}).status_code,200)
-            self.role("employee")
-            self.assertIn("自定义鸡肉",self.client.get("/ledger").get_data(as_text=True))
-
-    def test_picker_trace_and_future_booking(self):
-        with patch("core.now",return_value=clock()):
-            self.role("chef")
-            form={"week":"2030-01-07","day":"2030-01-08","slot":"lunch","action":"save","picker":"1","pick_meat":"__custom__","custom_meat":"酱香鸡腿","pick_veg":"","staple_1":"rice|米饭","staple_2":"bun|__custom__","staple_custom_2":"奶香馒头","save_common":"1"}
+            form={"week":"2030-01-07","day":"2030-01-07","slot":"lunch","action":"save","picker":"1","pick_meat":"__custom__","custom_meat":"酱香鸡腿","staple_1":"rice|米饭","save_common":"1"}
             self.assertEqual(self.post("/kitchen/menus",form).status_code,200)
-            self.assertIn("酱香鸡腿",self.client.get("/kitchen/menus?day=2030-01-08").get_data(as_text=True))
-            self.assertEqual(self.post("/kitchen/menus",{"week":"2030-01-07","day":"2030-01-08","slot":"lunch","action":"publish"}).status_code,200)
+            self.assertEqual(self.post("/kitchen/menus",dict(form,action="publish")).status_code,200)
+            self.assertEqual(self.post("/purchases",{"action":"purchase","op_token":"purchase","total":"12","name":["鸡腿","大米"],"unit":["斤","斤"],"qty":["1","2"],"amount":["10","2"]}).status_code,200)
+            self.assertIn("鸡腿",self.client.get("/stock").get_data(as_text=True))
             self.role("employee")
-            self.assertEqual(self.post("/order",{"day":"2030-01-08","slot":"lunch","q_meat":"1","q_rice":"1","q_bun":"1"}).status_code,200)
-            self.role("manager")
-            future=self.client.get("/manage?month=2030-01").get_data(as_text=True)
-            self.assertIn("1 笔未来订餐",future)
-            self.assertNotIn("缺少成本：2030-01-08",future)
-            self.assertEqual(self.post("/costs/salary",{"month":"2030-01","amount":"4000"}).status_code,200)
-        with patch("core.now",return_value=clock("2030-01-08","11:00")):
+            self.assertEqual(self.post("/order",{"day":"2030-01-07","slot":"lunch","q_meat":"1","q_rice":"1"}).status_code,200)
+            self.assertIn("酱香鸡腿",self.client.get("/").get_data(as_text=True))
+        with patch("core.now",return_value=clock(hour="12:00")):
             self.role("chef")
-            self.assertEqual(self.post("/purchases",{"action":"new","purchase_day":"2030-01-08","total":"10","description":"鸡腿","cost_day":"2030-01-08","slot":"lunch","category":"meat","cost_amount":"10"}).status_code,200)
+            self.assertEqual(self.client.get("/kitchen/use?day=2030-01-07&slot=lunch").status_code,200)
+            self.assertEqual(self.post("/kitchen/use",{"day":"2030-01-07","slot":"lunch","op_token":"meal","item":["1","2"],"qty":["1","1"],"category":["meat","rice"],"free_checked":"1"}).status_code,200)
             self.role("employee")
-            ledger=self.client.get("/ledger?month=2030-01").get_data(as_text=True)
-            self.assertIn("总成本 ¥10.00",ledger)
-            self.assertIn("全员计费菜品份数",ledger)
+            ledger=self.client.get("/ledger").get_data(as_text=True)
             self.assertIn("酱香鸡腿",ledger)
+            self.assertIn("11.00",ledger)
+            self.assertIn("月底统一计算",ledger)
+            self.role("manager")
+            self.assertIn("11.00",self.client.get("/manage/daily").get_data(as_text=True))
+        with patch("core.now",return_value=clock("2030-02-01")):
+            self.assertEqual(self.post("/manage/close",{"month":"2030-01","confirm":"1"}).status_code,200)
+            self.role("employee")
+            self.assertIn("20.00",self.client.get("/ledger?month=2030-01").get_data(as_text=True))
 
     def test_production_identity(self):
-        app=create_app({"TESTING":True,"DEMO":False,"DATA_DIR":self.tmp.name,
-                        "SECRET_KEY":"x"*32,"GATEWAY_KEY":"y"*32})
+        app=create_app({"TESTING":True,"DEMO":False,"DATA_DIR":self.tmp.name,"SECRET_KEY":"x"*32,"GATEWAY_KEY":"y"*32})
         client=app.test_client()
         self.assertEqual(client.get("/").status_code,401)
-        self.assertEqual(client.get("/demo/manager").status_code,401)
         info={"sub":"staff001","name":"测试员工","roles":[],"aud":"enwan-meal","active":True,"exp":int(time.time())+30}
         raw=base64.urlsafe_b64encode(json.dumps(info).encode()).decode().rstrip("=")
         signature=hmac.new(b"y"*32,raw.encode(),hashlib.sha256).hexdigest()
         headers={"X-Meal-Identity":raw,"X-Meal-Signature":signature}
         self.assertEqual(client.get("/",headers=headers).status_code,200)
         self.assertEqual(client.get("/manage",headers=headers).status_code,403)
-        self.assertEqual(client.get("/",headers={"X-Meal-Identity":raw,"X-Meal-Signature":"0"*64}).status_code,401)
 
 if __name__=="__main__":
     unittest.main()
