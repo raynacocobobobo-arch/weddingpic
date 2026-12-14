@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS bills(month TEXT NOT NULL REFERENCES closings(month),
  PRIMARY KEY(month,person));
 CREATE TABLE IF NOT EXISTS feedback(id INTEGER PRIMARY KEY, person TEXT NOT NULL REFERENCES people(id),
  anonymous INTEGER NOT NULL, tags TEXT NOT NULL,body TEXT NOT NULL,created TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS salary_requests(month TEXT PRIMARY KEY,amount INTEGER NOT NULL CHECK(amount>=0),actor TEXT NOT NULL,updated TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS closing_history(id INTEGER PRIMARY KEY,month TEXT NOT NULL,payload TEXT NOT NULL,actor TEXT NOT NULL,reason TEXT NOT NULL,created TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,actor TEXT NOT NULL,action TEXT NOT NULL,
  detail TEXT NOT NULL,created TEXT NOT NULL);
@@ -275,14 +276,17 @@ def preview(db,month):
                 pools.setdefault((o["day"],o["slot"],k),[]).append((p,detail))
     cost_map={}
     salary=db.execute("SELECT value FROM settings WHERE key=?",("salary:"+month,)).fetchone()
-    common=int(salary[0] if salary else 0)
+    salary_amount=int(salary[0] if salary else 0)
+    common=salary_amount
+    common_parts={"condiment":0,"gas":0,"equipment":0,"other":0}
     if salary is None:
         issues.append("请管理人员确认本月厨师工资（可为0）")
     # Salary is explicit monthly setting; other common costs are actual booked costs.
     if common<0: raise ValueError("工资参数错误")
     for c in db.execute("SELECT * FROM costs WHERE day>=? AND day<? AND void=0",(a,b)):
-        if c["category"]=="common":
+        if c["category"] in ("common","condiment","gas","equipment"):
             common+=c["amount"]
+            common_parts[c["category"] if c["category"]!="common" else "other"]+=c["amount"]
         elif c["category"]=="record":
             pass  # staple receipts for transparency, already charged at fixed unit rates
         else:
@@ -306,8 +310,23 @@ def preview(db,month):
         p["total"]=p["food"]+p["common"]
     pending=db.execute("SELECT COUNT(*) FROM orders WHERE day>=? AND day<? AND state='pending'",(a,b)).fetchone()[0]
     if pending: issues.append("仍有补餐待处理："+str(pending))
+    purchases=db.execute("SELECT COALESCE(SUM(amount),0) FROM receipts WHERE day>=? AND day<? AND void=0",(a,b)).fetchone()[0]
+    assigned=db.execute("SELECT COALESCE(SUM(amount),0) FROM costs WHERE day>=? AND day<? AND void=0",(a,b)).fetchone()[0]
+    carry=db.execute("""SELECT COALESCE(SUM(r.amount-COALESCE((SELECT SUM(c.amount) FROM costs c WHERE c.receipt=r.id AND c.void=0 AND c.day<?),0)),0)
+      FROM receipts r WHERE r.day<? AND r.void=0""",(b,b)).fetchone()[0]
+    food=sum(p["food"] for p in rows.values())
+    actual_food=sum(cost_map.values())
+    staple_record=db.execute("SELECT COALESCE(SUM(amount),0) FROM costs WHERE day>=? AND day<? AND category='record' AND void=0",(a,b)).fetchone()[0]
+    units=sum(p["units"] for p in rows.values())
+    costs={"salary":salary_amount,"salary_confirmed":salary is not None,"common_parts":common_parts,
+           "purchases":purchases,"assigned":assigned,"carry":carry,"actual_food":actual_food,
+           "staple_purchase":staple_record,"food_charge":food,"common":common,
+           "actual_cost":assigned+salary_amount,"cash_outlay":purchases+salary_amount,
+           "charge":sum(p["total"] for p in rows.values()),"units":units,
+           "meals":sum(p["meals"] for p in rows.values())}
+    costs["difference"]=costs["charge"]-costs["actual_cost"]
     return {"month":month,"rows":list(rows.values()),"common":common,"issues":issues,
-            "total":sum(p["total"] for p in rows.values())}
+            "total":costs["charge"],"costs":costs}
 
 def close_month(db,month,actor):
     valid_month(month)
@@ -345,3 +364,33 @@ def reopen_month(db,month,actor,reason):
     db.execute("DELETE FROM bills WHERE month=?",(month,))
     db.execute("DELETE FROM closings WHERE month=?",(month,))
     record(db,actor,"month.reopen",month+" "+reason)
+
+
+def month_result(db,month):
+    valid_month(month)
+    r=db.execute("SELECT payload FROM closings WHERE month=?",(month,)).fetchone()
+    if r:
+        result=json.loads(r["payload"])
+        if "costs" not in result: result["costs"]=None
+        return result,True
+    return preview(db,month),False
+
+def submit_salary(db,month,amount,actor):
+    valid_month(month)
+    if month>today()[:7]: raise ValueError("不能提交未来月份工资")
+    live=setting(db,"go_live")
+    check_open(db,live if live.startswith(month) else month+"-01")
+    if db.execute("SELECT 1 FROM settings WHERE key=?",("salary:"+month,)).fetchone():
+        raise ValueError("工资已确认，如需更正请联系管理人员")
+    db.execute("""INSERT INTO salary_requests VALUES(?,?,?,?) ON CONFLICT(month) DO UPDATE SET
+      amount=excluded.amount,actor=excluded.actor,updated=excluded.updated""",(month,amount,actor,stamp()))
+    record(db,actor,"salary.submit",month+" "+money(amount))
+
+def confirm_salary(db,month,amount,actor):
+    valid_month(month)
+    if month>today()[:7]: raise ValueError("不能确认未来月份工资")
+    live=setting(db,"go_live")
+    check_open(db,live if live.startswith(month) else month+"-01")
+    db.execute("INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+               ("salary:"+month,str(amount)))
+    record(db,actor,"salary.confirm",month+" "+money(amount))
