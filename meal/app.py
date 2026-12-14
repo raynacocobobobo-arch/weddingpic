@@ -349,7 +349,7 @@ def create_app(config=None):
                         v=request.form.get("pick_"+k,"")
                         if v=="__custom__": v=request.form.get("custom_"+k,"")
                         if v.strip(): items[k]=v.strip()
-                    for n in range(1,4):
+                    for n in range(1,7):
                         choice=request.form.get("staple_"+str(n),"")
                         if not choice: continue
                         k,sep,v=choice.partition("|")
